@@ -1,0 +1,69 @@
+{
+  "name": "@synergy/vault",
+  "version": "0.1.0",
+  "description": "Use Synergy Afriq Vault from your apps: a server client, a deploy-time CLI, a route handler, and React secret fields that fill themselves.",
+  "license": "MIT",
+  "author": "Abdul Aziz Ali",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dotaziz/synergy-vault.git",
+    "directory": "packages/vault-kit"
+  },
+  "homepage": "https://github.com/dotaziz/synergy-vault/tree/main/packages/vault-kit#readme",
+  "bugs": {
+    "url": "https://github.com/dotaziz/synergy-vault/issues"
+  },
+  "keywords": [
+    "secrets",
+    "vault",
+    "secret-manager",
+    "deployment",
+    "env"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": [
+    "*.css"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/client.d.ts",
+      "import": "./dist/client.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    },
+    "./styles.css": "./styles.css"
+  },
+  "files": [
+    "dist",
+    "styles.css",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "vault-kit": "./dist/cli.js"
+  }
+}

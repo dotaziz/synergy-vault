@@ -1,0 +1,77 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Synergy Afriq "security print" palette, shared with the support desk.
+ * Ink #16233B · Synergy Cyan #0B8FC4 (logo; non-text marks only) · Deep Cyan #0A79A8 (text/buttons, AA)
+ * Passbook Mist #EEF2F5 · Verified Green #1D7A55 · Stamp Red #B93A2B · Amber #C98A12 (waiting, warnings)
+ */
+@layer base {
+  :root {
+    --background: #eef2f5;
+    --foreground: #16233b;
+    --card: #ffffff;
+    --muted: #e9eef3;
+    --muted-foreground: #56677d;
+    --accent: #e2eef5;
+    --border: #d6dee6;
+    --input: #c9d3dd;
+    --ring: #0b8fc4;
+    --primary: #0a79a8;
+    --primary-foreground: #ffffff;
+    --brand: #0b8fc4;
+    --guilloche: #0b8fc4;
+    --sidebar: #ffffff;
+    --brass: #c98a12;
+    --brass-soft: #fbf1dc;
+    --brass-ink: #7f5507;
+    --ok: #1d7a55;
+    --ok-soft: #e1f0e8;
+    --gone: #b93a2b;
+    --gone-soft: #f8e5e2;
+    color-scheme: light;
+  }
+  .dark {
+    --background: #0f1828;
+    --foreground: #e3eaf2;
+    --card: #15213a;
+    --muted: #1c2a45;
+    --muted-foreground: #9aaabd;
+    --accent: #1e3048;
+    --border: #26354f;
+    --input: #2e3f5c;
+    --ring: #4db8e8;
+    --primary: #4db8e8;
+    --primary-foreground: #0f1828;
+    --brand: #4db8e8;
+    --guilloche: #4db8e8;
+    --sidebar: #12203a;
+    --brass: #e3b04b;
+    --brass-soft: #3a2e14;
+    --brass-ink: #f0cb7a;
+    --ok: #4cb98a;
+    --ok-soft: #15332a;
+    --gone: #e06a58;
+    --gone-soft: #3a1d1c;
+    color-scheme: dark;
+  }
+  * { @apply border-border; }
+  body { @apply bg-background font-sans text-foreground antialiased; }
+  :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
+}
+
+@layer utilities {
+  .custom-scrollbar::-webkit-scrollbar { width: 5px; }
+  .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+  .custom-scrollbar::-webkit-scrollbar-thumb { background: var(--border); border-radius: 9999px; }
+}
+
+/* The one orchestrated motion: the login rosette engraves itself once on load */
+@keyframes guilloche-draw {
+  from { stroke-dasharray: 1; stroke-dashoffset: 1; }
+  to { stroke-dasharray: 1; stroke-dashoffset: 0; }
+}
+.guilloche-draw { stroke-dasharray: 1; stroke-dashoffset: 1; animation: guilloche-draw 2.4s cubic-bezier(0.45, 0, 0.2, 1) forwards; }
+@media (prefers-reduced-motion: reduce) { .guilloche-draw { animation: none; stroke-dashoffset: 0; } }

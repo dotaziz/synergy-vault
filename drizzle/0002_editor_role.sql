@@ -1,0 +1,2 @@
+ALTER TABLE "grants" DROP CONSTRAINT "grants_role";--> statement-breakpoint
+ALTER TABLE "grants" ADD CONSTRAINT "grants_role" CHECK ("grants"."role" in ('viewer', 'accessor', 'version_adder', 'version_manager', 'editor', 'admin'));

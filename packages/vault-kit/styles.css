@@ -1,0 +1,29 @@
+/* Default look for @synergy/vault fields, in the Synergy Afriq palette. It inherits the host
+   app's font; override any --vk-* variable, or pass className/inputClassName to use your own classes. */
+.vk-field {
+  --vk-ink: #16233b; --vk-muted: #56677d; --vk-line: #c9d3dd; --vk-surface: #ffffff;
+  --vk-hover: #e2eef5; --vk-accent: #0a79a8; --vk-danger: #b93a2b; --vk-radius: 6px;
+  display: grid; gap: 6px; font: inherit; color: var(--vk-ink);
+}
+.dark .vk-field, [data-theme="dark"] .vk-field {
+  --vk-ink: #e3eaf2; --vk-muted: #9aaabd; --vk-line: #2e3f5c; --vk-surface: #15213a; --vk-hover: #1e3048; --vk-accent: #4db8e8; --vk-danger: #e06a58;
+}
+.vk-label { font-size: 0.875rem; font-weight: 500; }
+.vk-control { display: flex; align-items: stretch; border: 1px solid var(--vk-line); border-radius: var(--vk-radius); background: var(--vk-surface); }
+.vk-control:focus-within { border-color: var(--vk-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--vk-accent) 25%, transparent); }
+.vk-input { flex: 1; min-width: 0; border: 0; background: transparent; color: inherit; padding: 8px 10px; font-family: ui-monospace, "IBM Plex Mono", monospace; font-size: 0.875rem; outline: none; resize: vertical; }
+.vk-input[aria-invalid="true"] { color: var(--vk-danger); }
+.vk-actions { display: flex; align-items: center; gap: 2px; padding: 3px; }
+.vk-button { border: 0; background: transparent; color: var(--vk-muted); padding: 4px 8px; border-radius: 4px; font: inherit; font-size: 0.75rem; cursor: pointer; }
+.vk-button:hover:not(:disabled) { background: var(--vk-hover); color: var(--vk-ink); }
+.vk-button:disabled { opacity: 0.4; cursor: default; }
+.vk-button:focus-visible { outline: 2px solid var(--vk-accent); outline-offset: 1px; }
+.vk-picker { list-style: none; margin: 0; padding: 4px; max-height: 12rem; overflow-y: auto; border: 1px solid var(--vk-line); border-radius: var(--vk-radius); background: var(--vk-surface); }
+.vk-picker button { display: flex; width: 100%; justify-content: space-between; gap: 8px; border: 0; background: transparent; color: inherit; padding: 6px 8px; border-radius: 4px; text-align: left; font: inherit; font-size: 0.8125rem; cursor: pointer; }
+.vk-picker button:hover, .vk-picker button:focus-visible { background: var(--vk-hover); outline: none; }
+.vk-path { font-family: ui-monospace, "IBM Plex Mono", monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vk-hint { margin: 0; color: var(--vk-muted); font-size: 0.75rem; padding: 2px 0; }
+.vk-error { margin: 0; color: var(--vk-danger); font-size: 0.75rem; }
+.vk-origin { margin: 0; color: var(--vk-muted); font-size: 0.75rem; }
+.vk-origin .vk-path { color: var(--vk-ink); }
+.vk-origin-saved-unreadable, .vk-origin-unavailable { color: var(--vk-danger); }
