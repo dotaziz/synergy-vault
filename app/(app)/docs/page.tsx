@@ -144,16 +144,16 @@ const password = await vault.get('backend/production/DB_PASSWORD')`,
           </Section>
 
           <Section id="client" title="The npm package">
-            <p>Everything for using the vault from code is in one package, <Code>@synergy/vault</Code>:</p>
+            <p>Everything for using the vault from code is in one package, <Code>@synergyafriq/vault</Code>:</p>
             <Table head={['Import', 'Use it for']} rows={[
-              ['@synergy/vault', 'VaultClient: read, store, rotate and export secrets from server code'],
+              ['@synergyafriq/vault', 'VaultClient: read, store, rotate and export secrets from server code'],
               ['vault-kit (command line)', 'Deploy scripts and servers: write a .env file, or start an app with its secrets'],
-              ['@synergy/vault/server', 'The one route your app mounts so its forms can use the vault'],
-              ['@synergy/vault/react', 'Secret fields that fill themselves, generate values and save on submit'],
+              ['@synergyafriq/vault/server', 'The one route your app mounts so its forms can use the vault'],
+              ['@synergyafriq/vault/react', 'Secret fields that fill themselves, generate values and save on submit'],
             ]} />
             <p>Install it from a checkout of the vault repository with <Code>npm install ../synergy-vault/packages/vault-kit</Code>, or from a packed <Code>.tgz</Code>, until it is published to a registry. Use <Code>VaultClient</Code> only on servers: the key must never reach a browser. No npm at all? <a href="/api/client" download className="text-primary hover:underline">Download vault-client.ts</a>, the same client as a single file with no dependencies.</p>
             <Example tabs={{
-              TypeScript: `import { VaultClient, VaultClientError } from '@synergy/vault'
+              TypeScript: `import { VaultClient, VaultClientError } from '@synergyafriq/vault'
 
 const vault = new VaultClient({
   url: process.env.VAULT_URL!,
@@ -194,7 +194,7 @@ try {
             <p>Every automatic fill is logged in the vault as &quot;ama@&#8230; via Payroll admin: filled a form field&quot;. The field also offers <b>Generate</b>, <b>Vault</b> (pick another secret), <b>Show</b> and <b>Copy</b>.</p>
             <p><b>1. Mount the route</b> once on the app&apos;s server, with <Code>VAULT_URL</Code> and the app&apos;s <Code>VAULT_API_KEY</Code> set. Your <Code>authorize</Code> rule decides who may see, read or save:</p>
             <Example tabs={{
-              'app/api/vault-kit/route.ts': `import { createVaultHandler } from '@synergy/vault/server'
+              'app/api/vault-kit/route.ts': `import { createVaultHandler } from '@synergyafriq/vault/server'
 
 export const POST = createVaultHandler({
   project: 'payroll-app',
@@ -211,8 +211,8 @@ export const POST = createVaultHandler({
             <p><b>2. Link each field to its path.</b> Build the path from what the form is about, so it is the same every time:</p>
             <Example tabs={{
               'NewDatabaseForm.tsx': `'use client'
-import { VaultKitProvider, VaultSecretField, useVaultSecret } from '@synergy/vault/react'
-import '@synergy/vault/styles.css'
+import { VaultKitProvider, VaultSecretField, useVaultSecret } from '@synergyafriq/vault/react'
+import '@synergyafriq/vault/styles.css'
 
 function NewDatabase({ server, database }: { server: string; database: string }) {
   // This line is the link: this field <-> this secret.
@@ -256,14 +256,14 @@ export DATABASE_PASSWORD="$(npx vault-kit get backend/production/DB_PASSWORD)"`,
             <p>If the vault cannot be reached or the key lacks access, the command exits with an error, so a deploy script that stops on errors (<Code>set -e</Code>) halts instead of starting the app with missing secrets.</p>
             <h3 className="font-semibold">Inside the app: read at start-up</h3>
             <Example tabs={{
-              'Node.js': `import { VaultClient } from '@synergy/vault'
+              'Node.js': `import { VaultClient } from '@synergyafriq/vault'
 
 const vault = new VaultClient({ url: process.env.VAULT_URL!, apiKey: process.env.VAULT_API_KEY!, project: 'payroll-app' })
 Object.assign(process.env, await vault.export('backend/production', 'start payroll-api'))
 // now start the server; DB_PASSWORD, JWT_SECRET, … are set`,
               'Next.js (instrumentation.ts)': `export async function register() {
   if (process.env.NEXT_RUNTIME !== 'nodejs') return
-  const { VaultClient } = await import('@synergy/vault')
+  const { VaultClient } = await import('@synergyafriq/vault')
   const vault = new VaultClient({ url: process.env.VAULT_URL!, apiKey: process.env.VAULT_API_KEY!, project: 'payroll-app' })
   Object.assign(process.env, await vault.export('backend/production', 'start payroll-web'))
 }`,

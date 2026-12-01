@@ -1,5 +1,5 @@
 {
-  "name": "@synergy/vault",
+  "name": "@synergyafriq/vault",
   "version": "0.1.0",
   "description": "Use Synergy Afriq Vault from your apps: a server client, a deploy-time CLI, a route handler, and React secret fields that fill themselves.",
   "license": "MIT",

@@ -9,7 +9,7 @@ export { generatePassword }
 export type { GenerateOptions, KitInfo, KitSecret, KitStatus }
 
 // Browser half of the vault kit. It talks only to your app's own route (createVaultHandler), never to
-// the vault directly, so no key ever reaches the browser. Import '@synergy/vault/styles.css'
+// the vault directly, so no key ever reaches the browser. Import '@synergyafriq/vault/styles.css'
 // once, or style the vk-* classes yourself.
 
 export class VaultKitError extends Error {

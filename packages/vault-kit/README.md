@@ -1,19 +1,19 @@
-# @synergy/vault
+# @synergyafriq/vault
 
 Use Synergy Afriq Vault from your own apps: secret fields that generate, fill and save values, and a server client for reading, creating and rotating secrets.
 
 | Import | Runs on | Gives you |
 |---|---|---|
-| `@synergy/vault` | Server | `VaultClient`: get, put, rotate, export and every vault operation |
+| `@synergyafriq/vault` | Server | `VaultClient`: get, put, rotate, export and every vault operation |
 | `vault-kit` (command line) | Deploy scripts, servers | `env`, `get` and `run`: secrets as a `.env` file or environment variables |
-| `@synergy/vault/server` | Server | `createVaultHandler`: the one route the browser fields talk to |
-| `@synergy/vault/react` | Browser | `VaultKitProvider`, `VaultSecretField`, `useVaultSecret`, `useVaultKit` |
-| `@synergy/vault/styles.css` | Browser | Default field styles (optional) |
+| `@synergyafriq/vault/server` | Server | `createVaultHandler`: the one route the browser fields talk to |
+| `@synergyafriq/vault/react` | Browser | `VaultKitProvider`, `VaultSecretField`, `useVaultSecret`, `useVaultKit` |
+| `@synergyafriq/vault/styles.css` | Browser | Default field styles (optional) |
 
 ## Install
 
 ```sh
-npm install @synergy/vault
+npm install @synergyafriq/vault
 ```
 
 To try unreleased changes, install from a checkout instead: `npm install ../synergy-vault/packages/vault-kit` (run `npm run kit:build` in the vault repository first).
@@ -31,7 +31,7 @@ The browser never sees the vault key. Your server holds it, checks every request
 
 ```ts
 // app/api/vault-kit/route.ts (Next.js; any framework with Fetch-style handlers works)
-import { createVaultHandler } from '@synergy/vault/server'
+import { createVaultHandler } from '@synergyafriq/vault/server'
 import { currentUser } from '@/lib/auth'
 
 export const POST = createVaultHandler({
@@ -53,8 +53,8 @@ export const POST = createVaultHandler({
 
 ```tsx
 'use client'
-import { VaultKitProvider, VaultSecretField, useVaultSecret } from '@synergy/vault/react'
-import '@synergy/vault/styles.css'
+import { VaultKitProvider, VaultSecretField, useVaultSecret } from '@synergyafriq/vault/react'
+import '@synergyafriq/vault/styles.css'
 
 export function NewDatabaseForm({ server }: { server: string }) {
   return <VaultKitProvider><Form server={server} /></VaultKitProvider>
@@ -92,7 +92,7 @@ Each automatic fill is logged in the vault as "<person> via <app>: filled a form
 
 ## Styling
 
-`styles.css` uses the Synergy Afriq palette and inherits your font. Override `--vk-ink`, `--vk-muted`, `--vk-line`, `--vk-surface`, `--vk-hover`, `--vk-accent`, `--vk-danger` and `--vk-radius` on `.vk-field`, or skip the stylesheet and pass `className` / `inputClassName` (Tailwind classes work if your Tailwind config scans `node_modules/@synergy/vault/dist`). Dark mode follows a `.dark` class or `[data-theme="dark"]` on a parent.
+`styles.css` uses the Synergy Afriq palette and inherits your font. Override `--vk-ink`, `--vk-muted`, `--vk-line`, `--vk-surface`, `--vk-hover`, `--vk-accent`, `--vk-danger` and `--vk-radius` on `.vk-field`, or skip the stylesheet and pass `className` / `inputClassName` (Tailwind classes work if your Tailwind config scans `node_modules/@synergyafriq/vault/dist`). Dark mode follows a `.dark` class or `[data-theme="dark"]` on a parent.
 
 ## Deploy time: let the vault make and remember a service's secrets
 
@@ -137,7 +137,7 @@ There is no page scanning and no special class names. Each field is linked to on
 ## Server code
 
 ```ts
-import { VaultClient } from '@synergy/vault'
+import { VaultClient } from '@synergyafriq/vault'
 
 const vault = new VaultClient({ url: process.env.VAULT_URL!, apiKey: process.env.VAULT_API_KEY!, project: 'payroll-app' })
 const env = await vault.export('backend/production')            // { DB_PASSWORD: '…', … }

@@ -107,4 +107,4 @@ Only applications have API keys (see the **API docs** page in the app). Staff ne
 
 ## License
 
-[MIT](LICENSE). The client library is published as [`@synergy/vault`](packages/vault-kit) on npm.
+[MIT](LICENSE). The client library is published as [`@synergyafriq/vault`](packages/vault-kit) on npm.

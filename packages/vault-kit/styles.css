@@ -1,4 +1,4 @@
-/* Default look for @synergy/vault fields, in the Synergy Afriq palette. It inherits the host
+/* Default look for @synergyafriq/vault fields, in the Synergy Afriq palette. It inherits the host
    app's font; override any --vk-* variable, or pass className/inputClassName to use your own classes. */
 .vk-field {
   --vk-ink: #16233b; --vk-muted: #56677d; --vk-line: #c9d3dd; --vk-surface: #ffffff;
