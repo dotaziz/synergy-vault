@@ -1,4 +1,4 @@
-// Synergy Vault client for server-side code (Node 18+): the main entry of @synergyafriq/vault.
+// Synergy Vault client for server-side code (Node 20.19+): the main entry of @synergyafriq/vault.
 // A purpose (reason) is optional on every call; when given, it is recorded in the vault's activity log.
 // It has no dependencies, so the file can also be copied on its own. Never use it in a browser: the
 // API key must stay on the server (the React fields go through createVaultHandler instead).

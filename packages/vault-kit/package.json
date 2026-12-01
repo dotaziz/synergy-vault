@@ -1,6 +1,6 @@
 {
   "name": "@synergyafriq/vault",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Use Synergy Afriq Vault from your apps: a server client, a deploy-time CLI, a route handler, and React secret fields that fill themselves.",
   "license": "MIT",
   "author": "Abdul Aziz Ali",
@@ -30,15 +30,18 @@
   "exports": {
     ".": {
       "types": "./dist/client.d.ts",
-      "import": "./dist/client.js"
+      "import": "./dist/client.js",
+      "default": "./dist/client.js"
     },
     "./server": {
       "types": "./dist/server.d.ts",
-      "import": "./dist/server.js"
+      "import": "./dist/server.js",
+      "default": "./dist/server.js"
     },
     "./react": {
       "types": "./dist/react.d.ts",
-      "import": "./dist/react.js"
+      "import": "./dist/react.js",
+      "default": "./dist/react.js"
     },
     "./styles.css": "./styles.css"
   },
@@ -61,7 +64,7 @@
     }
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20.19"
   },
   "bin": {
     "vault-kit": "./dist/cli.js"
