@@ -1,6 +1,8 @@
 # @synergyafriq/vault
 
-Use Synergy Afriq Vault from your own apps: secret fields that generate, fill and save values, and a server client for reading, creating and rotating secrets.
+Use a [Synergy Vault](https://github.com/dotaziz/synergy-vault) server from any JavaScript or TypeScript app: a server client for reading, creating, generating and rotating secrets, a command line that hands secrets to apps in any language, a route handler, and React secret fields that fill themselves.
+
+Works in Node.js 20.19+, Bun and Deno, with any framework: Express, NestJS, Fastify, Hono, Remix, SvelteKit, Next.js or plain scripts. The React fields are optional.
 
 | Import | Runs on | Gives you |
 |---|---|---|
@@ -21,7 +23,7 @@ To try unreleased changes, install from a checkout instead: `npm install ../syne
 Then set, on the server only:
 
 ```sh
-VAULT_URL=https://vault.synergyafriq.com
+VAULT_URL=https://vault.example.com
 VAULT_API_KEY=svk_…     # the app's key from People & access, with "Can edit" on its folder
 ```
 
@@ -29,12 +31,14 @@ VAULT_API_KEY=svk_…     # the app's key from People & access, with "Can edit" 
 
 The browser never sees the vault key. Your server holds it, checks every request with your own rules, and the vault's activity log records which of your users did what.
 
-```ts
-// app/api/vault-kit/route.ts (Next.js; any framework with Fetch-style handlers works)
-import { createVaultHandler } from '@synergyafriq/vault/server'
-import { currentUser } from '@/lib/auth'
+`createVaultHandler` returns a standard `(request: Request) => Promise<Response>` handler, so it mounts anywhere. Define it once:
 
-export const POST = createVaultHandler({
+```ts
+// vault-route.ts
+import { createVaultHandler } from '@synergyafriq/vault/server'
+import { currentUser } from './auth'
+
+export const vaultRoute = createVaultHandler({
   project: 'payroll-app',            // vault project
   prefixes: ['backend', 'frontend'],  // folders this app may reach; everything else is "not found"
   appName: 'Payroll admin',           // shown in the vault log
@@ -49,10 +53,41 @@ export const POST = createVaultHandler({
 
 `action` is `list` (see names), `read` (get a value), or `write` (save a value). Return `false` to refuse.
 
+Then mount it at `/api/vault-kit` (or pass another path to `VaultKitProvider` as `endpoint`):
+
+```ts
+// Next.js (app/api/vault-kit/route.ts)
+export const POST = vaultRoute
+// Remix / React Router
+export const action = ({ request }) => vaultRoute(request)
+// SvelteKit (+server.ts)
+export const POST = ({ request }) => vaultRoute(request)
+// Hono
+app.post('/api/vault-kit', c => vaultRoute(c.req.raw))
+// Bun
+Bun.serve({ routes: { '/api/vault-kit': { POST: vaultRoute } } })
+// Deno
+Deno.serve(request => new URL(request.url).pathname === '/api/vault-kit' ? vaultRoute(request) : new Response(null, { status: 404 }))
+```
+
+Express and other Node frameworks that don't use web `Request` objects need a small adapter:
+
+```ts
+import express from 'express'
+
+app.post('/api/vault-kit', express.text({ type: '*/*', limit: '100kb' }), async (req, res) => {
+  const request = new Request(new URL(req.originalUrl, `${req.protocol}://${req.get('host')}`), {
+    method: 'POST', headers: new Headers(req.headers as Record<string, string>), body: req.body,
+  })
+  const response = await vaultRoute(request)
+  res.status(response.status).set(Object.fromEntries(response.headers)).send(await response.text())
+})
+```
+
 ## 2. Use the field in a form
 
 ```tsx
-'use client'
+'use client' // Next.js only; leave it out elsewhere
 import { VaultKitProvider, VaultSecretField, useVaultSecret } from '@synergyafriq/vault/react'
 import '@synergyafriq/vault/styles.css'
 

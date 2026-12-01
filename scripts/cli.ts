@@ -10,7 +10,8 @@ import { Vault } from '../lib/vault'
 const usage = `Usage: npm run cli -- <command>
   generate-master-key           Print a new 32-byte master key (base64). Store it outside the database.
   migrate                       Apply database migrations.
-  bootstrap <name> <email>      Create the "synergy" project and the first administrator, who signs in by email.
+  bootstrap <name> <email> [--project <id>]
+                                Create the first administrator, who signs in by email, and optionally a first project.
   set-email <name or id> <email> Set the email a staff member signs in with.
   create-tenant <name> [kind]   Create a tenant (kind: internal or client, default client).
   verify-audit                  Recompute the audit hash chain.
@@ -30,8 +31,11 @@ async function main() {
     const vault = new Vault(database.db, config.keys, config.activeKey, { destroyDelayDays: config.destroyDelayDays })
     if (command === 'migrate') console.log('Migrations applied.')
     if (command === 'bootstrap') {
-      if (!args[0] || !args[1]) throw new Error('Give the administrator a name and work email, e.g. npm run cli -- bootstrap "Ama Mensah" ama@synergyafriq.com')
-      await vault.createTenant(null, { name: 'synergy', kind: 'internal' }).catch(error => { if (!(error instanceof VaultError && error.code === 'exists')) throw error })
+      if (!args[0] || !args[1]) throw new Error('Give the administrator a name and work email, e.g. npm run cli -- bootstrap "Ada Lovelace" ada@example.com --project main')
+      const projectFlag = args.indexOf('--project')
+      const project = projectFlag === -1 ? null : args[projectFlag + 1]
+      if (projectFlag !== -1 && !project) throw new Error('Give the project id after --project, e.g. --project main')
+      if (project) await vault.createTenant(null, { name: project, kind: 'internal' }).catch(error => { if (!(error instanceof VaultError && error.code === 'exists')) throw error })
       const admin = await vault.createPrincipal(null, { name: args[0], kind: 'staff', email: args[1] })
       await vault.setGrant(null, { principalId: admin.id, tenant: '*', prefix: '', role: 'admin' })
       console.log(`Created administrator "${admin.name}" (${admin.email}). Sign in at the vault with that email; a link and code will be sent to it.`)
