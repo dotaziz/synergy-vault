@@ -1,6 +1,6 @@
 {
   "name": "@synergyafriq/vault",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Use Synergy Afriq Vault from your apps: a server client, a deploy-time CLI, a route handler, and React secret fields that fill themselves.",
   "license": "MIT",
   "author": "Abdul Aziz Ali",
