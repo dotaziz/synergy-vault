@@ -12,6 +12,7 @@
     "node": ">=22"
   },
   "scripts": {
+    "prepare": "node -e \"try{require('node:child_process').execFileSync('git',['config','core.hooksPath','.githooks'],{stdio:'ignore'})}catch{}\"",
     "dev": "next dev -p 4100",
     "build": "next build",
     "start": "next start -p 4100",
