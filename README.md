@@ -153,6 +153,7 @@ Only applications have API keys, so email sign-in cannot be bypassed. Codes are 
 | `aliases.set` | version_manager | `version: null` removes the alias |
 | `rotations.due` | viewer | Secrets past their rotation date |
 | `tenants.create`, `principals.*`, `grants.*`, `audit.list` | admin | Global admin for projects and principals |
+| `principals.rotateKey` | admin, or the application itself | An application may rotate its own key only with its current key. The replaced key keeps working for `overlapHours` (default 24) but cannot rotate again |
 
 Errors are `{ "error": { "code", "message" } }` with status 400, 401, 403, 404 (also for paths the caller has no grant on), 409 or 413.
 

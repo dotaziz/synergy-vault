@@ -12,7 +12,12 @@ import {
 import { auditLog, folders, grants, loginChallenges, principals, secretAliases, secrets, secretVersions, tenants, type SecretRow, type VersionRow } from './schema'
 
 export interface Principal { id: string; name: string; kind: 'staff' | 'application'; grants: Grant[] }
-export interface Caller { principal: Principal; ip: string }
+export interface Caller {
+  principal: Principal
+  ip: string
+  /** The key used was one a rotation has replaced, still valid only for its overlap period. */
+  viaPreviousKey?: boolean
+}
 export interface VaultOptions {
   destroyDelayDays?: number
   /**
@@ -178,7 +183,7 @@ export class Vault {
     if (!ipAllowed(row.allowedIps, ip)) return refuse(new VaultError('This API key may not be used from this address', 401, 'ip_not_allowed'), `address ${ip} is not allowed`)
     const rows = await this.db.select().from(grants).where(eq(grants.principalId, row.id))
     await this.db.update(principals).set({ lastUsedAt: new Date() }).where(eq(principals.id, row.id))
-    return { principal: { id: row.id, name: row.name, kind: row.kind, grants: rows.map(grant => ({ tenant: grant.tenant, prefix: grant.pathPrefix, role: grant.role })) }, ip }
+    return { principal: { id: row.id, name: row.name, kind: row.kind, grants: rows.map(grant => ({ tenant: grant.tenant, prefix: grant.pathPrefix, role: grant.role })) }, ip, viaPreviousKey: !current }
   }
 
   // Staff sign-in by email ---------------------------------------------------------------------
@@ -417,6 +422,9 @@ export class Vault {
     const key = newApiKey(id)
     return this.run(caller, { action: 'principal.rotate-key', detail: `principal ${id}, old key valid ${overlap} hours` }, async tx => {
       if (caller?.principal.id !== id) this.requireGlobalAdmin(caller, "Only global administrators rotate other principals' keys")
+      // A replaced key only keeps an application running until it switches over. Letting it rotate
+      // would let whoever leaked it mint a fresh key and cut off the replacement.
+      else if (caller.viaPreviousKey) denied('A key that has been replaced cannot rotate keys. Use the current key.')
       const [row] = await tx.select({ kind: principals.kind }).from(principals).where(eq(principals.id, id))
       if (!row) missing('Principal not found')
       if (row.kind !== 'application') bad('Staff sign in by email and have no API key', 'not_application')
