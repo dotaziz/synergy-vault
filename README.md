@@ -63,8 +63,9 @@ All settings are environment variables; `.env.example` lists them with comments.
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM_NAME`, `SMTP_FROM_EMAIL` | Any SMTP server, for sign-in emails |
 | `VAULT_TRUST_PROXY` | `true` behind exactly one reverse proxy that sets `X-Forwarded-For` |
 | `VAULT_DESTROY_DELAY_DAYS` | Days a destroyed version stays recoverable (default 30) |
+| `VAULT_AUDIT_ALLOW_UNSIGNED` | `true` only once, to `rewrap` an audit log from before keyed hashing. Otherwise unsigned entries count as tampering |
 
-Without `VAULT_TRUST_PROXY` the vault cannot see client addresses: the audit log records `unknown`, per-address sign-in limits are off, and API keys limited to certain addresses are refused. In development without `SMTP_HOST`, the sign-in link and code are shown on the sign-in page instead of being emailed.
+Without `VAULT_TRUST_PROXY` the vault cannot see client addresses: the audit log records `unknown`, per-address sign-in limits are off, and API keys and staff limited to certain addresses are refused. In development without `SMTP_HOST`, the sign-in link and code are shown on the sign-in page instead of being emailed.
 
 ## Use it from your apps
 
@@ -128,7 +129,7 @@ Grants apply to a project, or to a folder inside it. A caller without a grant on
 
 People never have passwords. An administrator adds them with their work email; they sign in by clicking the emailed link or typing the 6-digit code. Both work once and expire in 10 minutes. A code allows 5 tries, and an address can ask 5 times per 15 minutes. The sign-in page answers the same way whether or not an address has access. Signing out ends every session the person holds, and disabling someone ends their sessions at their next request.
 
-Only applications have API keys, so email sign-in cannot be bypassed.
+Only applications have API keys, so email sign-in cannot be bypassed. Codes are stored as keyed hashes, so someone who reads the database cannot work them out. Staff created with `allowedIps` are held to those addresses on every request, like API keys.
 
 ## HTTP API
 
@@ -138,9 +139,9 @@ Only applications have API keys, so email sign-in cannot be bypassed.
 | --- | --- | --- |
 | `projects.list` / `projects.create` | any / global admin | `id, title?, description?, kind?` |
 | `folders.list` / `folders.create` | viewer / editor | Parent folders are created too |
-| `secrets.create` | editor | `tenant, path, type, owner?, labels?, rotationDays?, expireAt?` |
+| `secrets.create` | editor | `tenant, path, type, owner?, labels?, rotationDays?, expireAt?`. After `expireAt` (a future ISO date) no version is handed out: access and provision fail with `secret_expired` and export leaves the secret out |
 | `secrets.ensure` | editor | Creates the secret if missing; the type must match if it exists |
-| `secrets.provision` | editor | `tenant, folder, secrets: { NAME: "password" \| "key" \| "provided" \| {…} }`. Returns every value, generating missing ones the first time; `missing` lists values a person must add |
+| `secrets.provision` | editor | `tenant, folder, secrets: { NAME: "password" \| "key" \| "provided" \| {…} }`. Returns every value, generating missing ones the first time; `missing` lists values a person must add. A secret whose versions were all disabled or destroyed is not regenerated: the call fails with `no_enabled_version` until a person enables one, adds one, or deletes the secret |
 | `secrets.delete` | editor / admin | Editors may delete a secret whose versions are all destroyed; one that still holds values needs admin |
 | `secrets.export` | accessor | Latest values under a folder, keyed by relative path; each read is audited |
 | `secrets.get` / `secrets.list` | viewer | Metadata, versions and etag; never values |
@@ -161,12 +162,17 @@ Errors are `{ "error": { "code", "message" } }` with status 400, 401, 403, 404 (
 - **Backups:** back up the database and the master key **separately**. Without the master key the database is unreadable; with both in one place, a stolen backup gives everything away.
 - **Audit check:** `npm run cli -- verify-audit` recomputes the tamper-evident chain and reports the first broken entry, if any.
 - **Other commands:** `npm run cli -- migrate | set-email "<name>" <email> | create-tenant <id> [internal|client] | rewrap | sweep`.
+- **Bootstrap** only seeds an empty vault: once an active administrator exists it is refused, so add people in the Admin page. If every administrator is locked out, `bootstrap ... --force` adds another.
 
 ### Rotating the master key
 
 1. Generate a new key and make it active (`VAULT_MASTER_KEY_FILE`), moving the old one into `VAULT_PREVIOUS_MASTER_KEYS`. Restart; everyone signs in again.
-2. Run `npm run cli -- rewrap`. It re-wraps every stored value under the new key and re-signs the audit log, after checking that the log is intact.
+2. Run `npm run cli -- rewrap`. It re-wraps every stored value under the new key and re-signs the audit log, after checking that the log is intact. Values stored before path binding are re-encrypted so that, like newer ones, they are bound to their project and path: a row moved to another path in the database no longer decrypts.
 3. Remove the old key from `VAULT_PREVIOUS_MASTER_KEYS` and restart.
+
+### Upgrading an existing vault to path-bound values
+
+Run `npm run cli -- rewrap` once after upgrading to this version, even without a new key: it binds older values to their path. If `verify-audit` reports unsigned entries, run it with `VAULT_AUDIT_ALLOW_UNSIGNED=true` that one time, then remove the setting.
 
 ## Development
 
