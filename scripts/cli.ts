@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto'
 import { loadConfig } from '../lib/config'
 import { connect, migrate } from '../lib/db'
 import { VaultError } from '../lib/policy'
-import { principals } from '../lib/schema'
+import { and, eq } from 'drizzle-orm'
+import { grants, principals } from '../lib/schema'
 import { Vault } from '../lib/vault'
 
 // Operator commands. API keys are printed once and never stored in plain text.
@@ -10,13 +11,17 @@ import { Vault } from '../lib/vault'
 const usage = `Usage: npm run cli -- <command>
   generate-master-key           Print a new 32-byte master key (base64). Store it outside the database.
   migrate                       Apply database migrations.
-  bootstrap <name> <email> [--project <id>]
+  bootstrap <name> <email> [--project <id>] [--force]
                                 Create the first administrator, who signs in by email, and optionally a first project.
+                                Refused once an active administrator exists (add people in the app instead);
+                                --force adds another, for when every administrator is locked out.
   set-email <name or id> <email> Set the email a staff member signs in with.
   create-tenant <name> [kind]   Create a tenant (kind: internal or client, default client).
   verify-audit                  Recompute the audit hash chain.
   rewrap                        After making a new master key active: re-wrap every value and re-sign the
                                 audit log under it, so previous keys can be removed from the config.
+                                Also re-seals values stored before they were bound to their path.
+                                A log from before keyed hashing needs VAULT_AUDIT_ALLOW_UNSIGNED=true once.
   sweep                         Expire pending versions and finish scheduled destruction now.`
 
 async function main() {
@@ -28,13 +33,21 @@ async function main() {
   const database = connect(config.databaseUrl)
   try {
     await migrate(database.db)
-    const vault = new Vault(database.db, config.keys, config.activeKey, { destroyDelayDays: config.destroyDelayDays })
+    const vault = new Vault(database.db, config.keys, config.activeKey, { destroyDelayDays: config.destroyDelayDays, allowUnsignedAudit: config.allowUnsignedAudit })
     if (command === 'migrate') console.log('Migrations applied.')
     if (command === 'bootstrap') {
       if (!args[0] || !args[1]) throw new Error('Give the administrator a name and work email, e.g. npm run cli -- bootstrap "Ada Lovelace" ada@example.com --project main')
       const projectFlag = args.indexOf('--project')
       const project = projectFlag === -1 ? null : args[projectFlag + 1]
       if (projectFlag !== -1 && !project) throw new Error('Give the project id after --project, e.g. --project main')
+      // An existing vault gets administrators through the app, where the change is made by a signed-in
+      // person and audited as theirs. The CLI acts as SYSTEM, so it only seeds an empty vault unless forced.
+      const admins = await database.db.select({ name: principals.name }).from(grants)
+        .innerJoin(principals, eq(principals.id, grants.principalId))
+        .where(and(eq(grants.tenant, '*'), eq(grants.pathPrefix, ''), eq(grants.role, 'admin'), eq(principals.status, 'active')))
+      if (admins.length && !args.includes('--force')) {
+        throw new Error(`This vault already has an administrator (${admins.map(admin => admin.name).join(', ')}). Add people in the vault's Admin page instead. If every administrator is locked out, run bootstrap again with --force.`)
+      }
       if (project) await vault.createTenant(null, { name: project, kind: 'internal' }).catch(error => { if (!(error instanceof VaultError && error.code === 'exists')) throw error })
       const admin = await vault.createPrincipal(null, { name: args[0], kind: 'staff', email: args[1] })
       await vault.setGrant(null, { principalId: admin.id, tenant: '*', prefix: '', role: 'admin' })
@@ -52,7 +65,7 @@ async function main() {
     if (command === 'verify-audit') {
       const result = await vault.verifyAudit()
       console.log(result.brokenAt === null ? `Audit chain intact (${result.checked} entries).` : `Audit chain BROKEN at entry ${result.brokenAt} after ${result.checked} valid entries: ${result.reason}.`)
-      if (result.unsigned) console.log(`${result.unsigned} older entries are hashed without a key, so someone with database access could rewrite them undetected. Run "rewrap" to sign them.`)
+      if (result.unsigned) console.log(`${result.unsigned} older entries are hashed without a key, so someone with database access could rewrite them undetected. Run "rewrap" with VAULT_AUDIT_ALLOW_UNSIGNED=true once to sign them, then remove that setting.`)
       if (result.brokenAt !== null) process.exitCode = 2
     }
     if (command === 'rewrap') {

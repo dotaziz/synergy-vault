@@ -22,7 +22,8 @@ export function parseEnv(text: string): EnvParse {
     const quote = value[0]
     if ((quote === '"' || quote === "'") && value.length >= 2 && value.endsWith(quote)) {
       value = value.slice(1, -1)
-      if (quote === '"') value = value.replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+      // One pass, so an escaped backslash before "n" (a Windows path such as C:\\new) stays a backslash.
+      if (quote === '"') value = value.replace(/\\([\\"nr])/g, (_, char: string) => char === 'n' ? '\n' : char === 'r' ? '\r' : char)
     } else {
       // An unquoted value ends at a " #" comment.
       value = value.replace(/\s+#.*$/, '')
@@ -38,6 +39,6 @@ export function formatEnv(values: Record<string, string>) {
   return Object.keys(values).sort().map(name => {
     const value = values[name]
     const safe = /^[A-Za-z0-9_./:@+=-]*$/.test(value)
-    return `${name}=${safe ? value : `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`}`
+    return `${name}=${safe ? value : `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r')}"`}`
   }).join('\n') + '\n'
 }

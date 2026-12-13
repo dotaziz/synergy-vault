@@ -32,7 +32,15 @@ export async function DELETE(request: NextRequest) {
   const session = openSession(request.cookies.get(SESSION_COOKIE)?.value)
   if (session) {
     try {
-      await (await getVault()).revokeSessions(session.principalId, clientIp(request))
+      const vault = await getVault()
+      const ip = clientIp(request)
+      // Only a session that still works may end the others. A revoked or stolen-then-revoked cookie
+      // just has its cookie cleared, so it cannot keep signing the person out of new sessions.
+      const caller = await vault.authenticateSession(session.principalId, ip, session.issuedAt).catch(error => {
+        if (error instanceof VaultError) return null
+        throw error
+      })
+      if (caller) await vault.revokeSessions(caller.principal.id, ip)
     } catch (error) {
       console.error('[vault] sign-out could not revoke sessions:', error)
       return NextResponse.json({ error: { code: 'internal', message: 'Signed out here, but other sessions could not be ended. Try again.' } }, { status: 500, headers: noStore })

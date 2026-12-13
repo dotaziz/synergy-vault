@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { BodyTooLarge, readJsonObject } from '@/lib/body'
 import { mailConfigured, sendSignInEmail } from '@/lib/mail'
 import { LOGIN_TTL_MS, VaultError } from '@/lib/policy'
 import { hit, limited } from '@/lib/rate-limit'
@@ -24,7 +25,7 @@ export async function POST(request: Request) {
   try {
     // A missing mail server fails every request the same way, so it reveals nothing about the address.
     if (process.env.NODE_ENV === 'production' && !mailConfigured()) throw new Error('SMTP_HOST is not set, so sign-in emails cannot be sent')
-    const body = await request.json().catch(() => ({})) as { email?: unknown }
+    const body = await readJsonObject(request, 4096) as { email?: unknown }
     const base = publicUrl(request)
     const challenge = await (await getVault()).startLogin({ email: body.email }, ip)
     let dev: { link: string; code: string } | undefined
@@ -38,6 +39,7 @@ export async function POST(request: Request) {
     }
     return NextResponse.json({ ok: true, message: SENT, emailConfigured: mailConfigured(), ...(dev ? { dev } : {}) }, { headers: noStore })
   } catch (error) {
+    if (error instanceof BodyTooLarge) return NextResponse.json({ error: { code: 'too_large', message: error.message } }, { status: 413, headers: noStore })
     if (error instanceof VaultError) return NextResponse.json({ error: { code: error.code, message: error.message } }, { status: error.status, headers: noStore })
     console.error('[vault] sign-in request failed:', error)
     return NextResponse.json({ error: { code: 'internal', message: 'The sign-in email could not be sent. Try again shortly.' } }, { status: 500, headers: noStore })

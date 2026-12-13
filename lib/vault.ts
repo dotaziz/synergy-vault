@@ -2,7 +2,7 @@ import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
 import { and, asc, count, desc, eq, gt, gte, inArray, isNull, like, lt, lte, max, ne, or, sql, type SQL } from 'drizzle-orm'
 import type { AnyPgColumn } from 'drizzle-orm/pg-core'
-import { auditHash, decryptValue, deriveKey, encryptValue, generateValue, newApiKey, parseApiKey, rewrap, sameHash, sha256, type MasterKey } from './crypto'
+import { auditHash, decryptValue, deriveKey, encryptValue, generateValue, loginCodeHash, newApiKey, parseApiKey, rewrap, sameHash, sealFormat, sha256, type MasterKey, type Sealed } from './crypto'
 import type { Db, Store, Tx } from './db'
 import {
   allows, ancestors, bad, canMove, email as parseEmail, escapeLike, LOGIN_MAX_ATTEMPTS, LOGIN_MAX_REQUESTS, LOGIN_TTL_MS, LOGIN_WINDOW_MS, conflict, DEFAULT_DESTROY_DELAY_DAYS, denied, generatePolicy, labels as parseLabels, missing, owner as parseOwner,
@@ -13,7 +13,15 @@ import { auditLog, folders, grants, loginChallenges, principals, secretAliases, 
 
 export interface Principal { id: string; name: string; kind: 'staff' | 'application'; grants: Grant[] }
 export interface Caller { principal: Principal; ip: string }
-export interface VaultOptions { destroyDelayDays?: number }
+export interface VaultOptions {
+  destroyDelayDays?: number
+  /**
+   * Accept audit entries hashed without a key. Only databases from before keyed hashing have them;
+   * set it once to run `rewrap`, which signs them. Off by default, because someone with database
+   * access could otherwise strip every signature and rebuild the chain with plain hashes.
+   */
+  allowUnsignedAudit?: boolean
+}
 
 interface AuditMeta { action: string; tenant?: string | null; path?: string | null; purpose?: string | null; detail?: string | null }
 
@@ -39,6 +47,20 @@ function ipAllowed(allowed: string[], ip: string) {
   })
 }
 
+/**
+ * What a stored value is bound to. New values bind the project and path as well as the secret id and
+ * version, so a row moved to another path in the database no longer decrypts; values sealed before
+ * that ("v1") use the old context until `rewrap` re-seals them.
+ */
+function valueContext(secret: { id: string; tenant: string; path: string }, number: number, ciphertext?: string) {
+  const base = `${secret.id}:${number}`
+  return ciphertext && sealFormat(ciphertext) === 'v1' ? base : `${base}:${secret.tenant}/${secret.path}`
+}
+
+function sealedOf(version: VersionRow): Sealed | null {
+  return version.ciphertext && version.wrappedKey && version.keyId ? { ciphertext: version.ciphertext, wrappedKey: version.wrappedKey, keyId: version.keyId } : null
+}
+
 function versionNumber(value: unknown) {
   if (!Number.isInteger(value) || (value as number) < 1) bad('version is a positive whole number')
   return value as number
@@ -48,11 +70,30 @@ export class Vault {
   private readonly destroyDelayDays: number
   /** HMAC keys for the audit chain, one per loaded master key, by master key id. */
   private readonly auditKeys: Map<string, Buffer>
+  /** HMAC keys for sign-in codes, one per loaded master key; the active one is first. */
+  private readonly loginKeys: Buffer[]
+  private readonly allowUnsignedAudit: boolean
 
   constructor(private readonly db: Db, private readonly keys: MasterKey[], private readonly activeKey: MasterKey, options: VaultOptions = {}) {
     if (!keys.some(key => key.id === activeKey.id)) throw new Error('The active master key must be among the loaded keys')
     this.destroyDelayDays = options.destroyDelayDays ?? DEFAULT_DESTROY_DELAY_DAYS
+    this.allowUnsignedAudit = options.allowUnsignedAudit ?? false
     this.auditKeys = new Map(keys.map(key => [key.id, deriveKey(key, 'audit:v1')]))
+    this.loginKeys = [activeKey, ...keys.filter(key => key.id !== activeKey.id)].map(key => deriveKey(key, 'login-code:v1'))
+  }
+
+  private decrypt(secret: { id: string; tenant: string; path: string }, number: number, sealed: Sealed) {
+    return decryptValue(this.keys, sealed, valueContext(secret, number, sealed.ciphertext))
+  }
+
+  /** After its expireAt no version of a secret is handed out, by any read path. */
+  private guardExpired(secret: { tenant: string; path: string; expireAt: Date | null }) {
+    if (secret.expireAt && secret.expireAt <= new Date()) conflict(`${secret.tenant}/${secret.path} expired on ${secret.expireAt.toISOString()}; its values can no longer be read`, 'secret_expired')
+  }
+
+  /** Applications never change client-owned secrets: not their values, states or aliases. */
+  private guardClientOwned(caller: Caller, secret: SecretRow) {
+    if (secret.owner === 'client' && caller.principal.kind === 'application') denied('Applications may not change client-owned secrets')
   }
 
   // Audit ----------------------------------------------------------------------------------------
@@ -123,10 +164,18 @@ export class Vault {
     const hash = sha256(parsed.secret)
     const current = !!row && sameHash(row.keyHash, hash)
     const previous = !!row?.previousKeyHash && !!row.previousKeyExpiresAt && row.previousKeyExpiresAt > new Date() && sameHash(row.previousKeyHash, hash)
+    if (!row) throw unauthenticated()
+    // Refusals for a real principal are audited (never the key itself). Unknown ids are not, so random
+    // keys cannot be used to flood the audit log.
+    const refuse = async (error: VaultError, reason: string): Promise<never> => {
+      await this.auditEvent({ principal: row.id, ip, action: 'principal.authenticate', result: 'denied', detail: reason })
+      throw error
+    }
+    if (!(current || previous)) return refuse(unauthenticated(), 'wrong or expired API key')
     // Only applications use keys. Staff sign in by email, so a staff key (if one exists) opens nothing.
-    if (!row || !(current || previous) || row.status !== 'active' || row.kind !== 'application') throw unauthenticated()
-    if (row.allowedIps.length && ip === 'unknown') throw new VaultError('This key is limited to certain addresses, but the vault cannot see the caller\'s address. Run it behind the proxy with VAULT_TRUST_PROXY=true.', 401, 'ip_not_allowed')
-    if (!ipAllowed(row.allowedIps, ip)) throw new VaultError('This API key may not be used from this address', 401, 'ip_not_allowed')
+    if (row.status !== 'active' || row.kind !== 'application') return refuse(unauthenticated(), row.status !== 'active' ? 'principal is disabled' : 'staff principals have no API key')
+    if (row.allowedIps.length && ip === 'unknown') return refuse(new VaultError('This key is limited to certain addresses, but the vault cannot see the caller\'s address. Run it behind the proxy with VAULT_TRUST_PROXY=true.', 401, 'ip_not_allowed'), 'address unknown for an address-limited key')
+    if (!ipAllowed(row.allowedIps, ip)) return refuse(new VaultError('This API key may not be used from this address', 401, 'ip_not_allowed'), `address ${ip} is not allowed`)
     const rows = await this.db.select().from(grants).where(eq(grants.principalId, row.id))
     await this.db.update(principals).set({ lastUsedAt: new Date() }).where(eq(principals.id, row.id))
     return { principal: { id: row.id, name: row.name, kind: row.kind, grants: rows.map(grant => ({ tenant: grant.tenant, prefix: grant.pathPrefix, role: grant.role })) }, ip }
@@ -148,6 +197,10 @@ export class Vault {
     const [row] = await this.db.select().from(principals).where(eq(principals.id, principalId))
     if (!row || row.kind !== 'staff' || row.status !== 'active') throw unauthenticated()
     if (issuedAt !== undefined && row.sessionsRevokedAt && issuedAt <= row.sessionsRevokedAt.getTime()) throw unauthenticated()
+    // Staff limited to certain addresses are held to them on every request, as keys are.
+    if (row.allowedIps.length && (ip === 'unknown' || !ipAllowed(row.allowedIps, ip))) {
+      throw new VaultError(ip === 'unknown' ? 'Your account is limited to certain addresses, but the vault cannot see yours. Run it behind the proxy with VAULT_TRUST_PROXY=true.' : 'Your account may not be used from this address', 401, 'ip_not_allowed')
+    }
     const rows = await this.db.select().from(grants).where(eq(grants.principalId, row.id))
     await this.db.update(principals).set({ lastUsedAt: new Date() }).where(eq(principals.id, row.id))
     return { principal: { id: row.id, name: row.name, kind: row.kind, grants: rows.map(grant => ({ tenant: grant.tenant, prefix: grant.pathPrefix, role: grant.role })) }, ip }
@@ -171,17 +224,23 @@ export class Vault {
       await this.auditEvent({ principal: row?.id ?? SYSTEM, ip, action: 'session.request', result: 'denied', detail: `no active staff account for ${address}` })
       return null
     }
-    const [recent] = await this.db.select({ total: count() }).from(loginChallenges)
-      .where(and(eq(loginChallenges.principalId, row.id), gte(loginChallenges.createdAt, new Date(Date.now() - LOGIN_WINDOW_MS))))
-    if (recent.total >= LOGIN_MAX_REQUESTS) {
-      await this.auditEvent({ principal: row.id, ip, action: 'session.request', result: 'denied', detail: 'too many sign-in requests' })
-      return null
-    }
     const id = randomUUID()
     const token = randomBytes(32).toString('base64url')
     const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
     const expiresAt = new Date(Date.now() + LOGIN_TTL_MS)
-    await this.db.insert(loginChallenges).values({ id, principalId: row.id, tokenHash: sha256(token), codeHash: sha256(`${id}:${code}`), expiresAt, requestIp: ip })
+    // Count and insert under a lock on the person, so requests sent at once cannot all pass the limit.
+    const issued = await this.db.transaction(async tx => {
+      await tx.select({ id: principals.id }).from(principals).where(eq(principals.id, row.id)).for('update')
+      const [recent] = await tx.select({ total: count() }).from(loginChallenges)
+        .where(and(eq(loginChallenges.principalId, row.id), gte(loginChallenges.createdAt, new Date(Date.now() - LOGIN_WINDOW_MS))))
+      if (recent.total >= LOGIN_MAX_REQUESTS) return false
+      await tx.insert(loginChallenges).values({ id, principalId: row.id, tokenHash: sha256(token), codeHash: loginCodeHash(this.loginKeys[0], id, code), expiresAt, requestIp: ip })
+      return true
+    })
+    if (!issued) {
+      await this.auditEvent({ principal: row.id, ip, action: 'session.request', result: 'denied', detail: 'too many sign-in requests' })
+      return null
+    }
     await this.auditEvent({ principal: row.id, ip, action: 'session.request', result: 'ok' })
     return { principal: { id: row.id, name: row.name, email: address }, token, code, expiresAt }
   }
@@ -206,7 +265,8 @@ export class Vault {
         const [counted] = await this.db.update(loginChallenges).set({ attempts: sql`${loginChallenges.attempts} + 1` })
           .where(and(eq(loginChallenges.id, latest.id), isNull(loginChallenges.usedAt), lt(loginChallenges.attempts, LOGIN_MAX_ATTEMPTS)))
           .returning({ attempts: loginChallenges.attempts })
-        if (counted && /^\d{6}$/.test(code) && sameHash(latest.codeHash, sha256(`${latest.id}:${code}`))) challenge = latest
+        // Any loaded master key: a code sent just before a key rotation still works for its 10 minutes.
+        if (counted && /^\d{6}$/.test(code) && this.loginKeys.some(key => sameHash(latest.codeHash, loginCodeHash(key, latest.id, code)))) challenge = latest
         else if (counted && counted.attempts >= LOGIN_MAX_ATTEMPTS) {
           // The last allowed try was wrong: spend the challenge.
           await this.db.update(loginChallenges).set({ usedAt: now }).where(eq(loginChallenges.id, latest.id))
@@ -465,7 +525,7 @@ export class Vault {
 
   private async storeVersion(tx: Tx, caller: Caller, secret: SecretRow, value: string, why: string | null, state: 'enabled' | 'pending') {
     const number = await this.nextNumber(tx, secret.id)
-    const sealed = encryptValue(this.activeKey, value, `${secret.id}:${number}`)
+    const sealed = encryptValue(this.activeKey, value, valueContext(secret, number))
     const pendingExpiresAt = state === 'pending' ? new Date(Date.now() + PENDING_TTL_MS) : null
     await tx.insert(secretVersions).values({
       secretId: secret.id, number, state, ciphertext: sealed.ciphertext, wrappedKey: sealed.wrappedKey, keyId: sealed.keyId,
@@ -499,6 +559,7 @@ export class Vault {
     const tenant = tenantName(input.tenant), path = secretPath(input.path), type = secretType(input.type)
     const owner = parseOwner(input.owner), labels = parseLabels(input.labels), rotationDays = parseRotation(input.rotationDays)
     const expireAt = input.expireAt === undefined || input.expireAt === null ? null : typeof input.expireAt === 'string' && !Number.isNaN(Date.parse(input.expireAt)) ? new Date(input.expireAt) : bad('expireAt is an ISO date')
+    if (expireAt && expireAt <= new Date()) bad('expireAt must be in the future')
     if (owner === 'client' && rotationDays) bad('Client-owned secrets have no rotation')
     return this.run(caller, { action: 'secret.create', tenant, path }, async tx => {
       this.require(caller, 'create', tenant, path)
@@ -578,9 +639,12 @@ export class Vault {
       const versions: Record<string, number> = {}
       for (const { secret, version } of rows) {
         const relative = prefix ? secret.path.slice(prefix.length + 1) : secret.path
-        if (relative in values || (!recursive && relative.includes('/'))) continue
-        if (!allows(caller.principal.grants, 'access', tenant, secret.path) || !version.ciphertext || !version.wrappedKey || !version.keyId) continue
-        values[relative] = decryptValue(this.keys, { ciphertext: version.ciphertext, wrappedKey: version.wrappedKey, keyId: version.keyId }, `${secret.id}:${version.number}`)
+        // Own keys only: "in" would also match inherited names such as "constructor".
+        if (Object.hasOwn(values, relative) || (!recursive && relative.includes('/'))) continue
+        const sealed = sealedOf(version)
+        // Expired secrets are left out, like ones the caller may not read.
+        if (!allows(caller.principal.grants, 'access', tenant, secret.path) || !sealed || (secret.expireAt && secret.expireAt <= new Date())) continue
+        values[relative] = this.decrypt(secret, version.number, sealed)
         versions[relative] = version.number
         await this.appendAudit(tx, { principal: caller.principal.id, ip: caller.ip, action: 'version.access', tenant, path: secret.path, version: version.number, result: 'ok', purpose: why })
       }
@@ -622,14 +686,21 @@ export class Vault {
       for (const { name, path, spec } of wanted) {
         const secret = byPath.get(path) ?? missing(`Secret ${path} not found`)
         if (secret.type !== spec.type) conflict(`${tenant}/${path} exists as a ${secret.type}, not a ${spec.type}`, 'type_mismatch')
+        this.guardExpired(secret)
         const latest = await this.latestEnabled(tx, secret.id)
-        if (latest?.ciphertext && latest.wrappedKey && latest.keyId) {
-          values[name] = decryptValue(this.keys, { ciphertext: latest.ciphertext, wrappedKey: latest.wrappedKey, keyId: latest.keyId }, `${secret.id}:${latest.number}`)
+        const sealed = latest && sealedOf(latest)
+        if (latest && sealed) {
+          values[name] = this.decrypt(secret, latest.number, sealed)
           versions[name] = latest.number
           await this.appendAudit(tx, { principal: caller.principal.id, ip: caller.ip, action: 'version.access', tenant, path, version: latest.number, result: 'ok', purpose: why })
           continue
         }
         if (!spec.policy) { absent.push(name); continue }
+        // Generate only for a secret that never had a value. One whose versions were all disabled or
+        // destroyed was taken out of use on purpose: a fresh value would silently replace a key that
+        // signed sessions or encrypted data, so a person decides what happens next.
+        const [earlier] = await tx.select({ number: secretVersions.number }).from(secretVersions).where(eq(secretVersions.secretId, secret.id)).limit(1)
+        if (earlier) conflict(`${tenant}/${path} has no enabled version. Enable one, add a new value, or delete the secret to have a new one generated.`, 'no_enabled_version')
         if (secret.owner === 'client' && caller.principal.kind === 'application') denied(`Applications may not set client-owned secrets such as ${path}`)
         const value = generateValue(spec.policy)
         const { number } = await this.storeVersion(tx, caller, secret, value, why, 'enabled')
@@ -667,7 +738,7 @@ export class Vault {
     return this.run(caller, { action: 'version.add', tenant, path, purpose: why }, async tx => {
       this.require(caller, 'add', tenant, path)
       const secret = await this.findSecret(tx, tenant, path, true)
-      if (secret.owner === 'client' && caller.principal.kind === 'application') denied('Applications may not change client-owned secrets')
+      this.guardClientOwned(caller, secret)
       const { number } = await this.storeVersion(tx, caller, secret, value, why, 'enabled')
       return { version: number, state: 'enabled' as const, etag: await this.touch(tx, secret, true) }
     })
@@ -679,7 +750,7 @@ export class Vault {
     return this.run(caller, { action: 'version.generate', tenant, path, purpose: why }, async tx => {
       this.require(caller, 'add', tenant, path)
       const secret = await this.findSecret(tx, tenant, path, true)
-      if (secret.owner === 'client' && caller.principal.kind === 'application') denied('Applications may not change client-owned secrets')
+      this.guardClientOwned(caller, secret)
       const value = generateValue(generatePolicy(secret.type as never, input.policy))
       const { number, pendingExpiresAt } = await this.storeVersion(tx, caller, secret, value, why, 'pending')
       return { version: number, state: 'pending' as const, value, pendingExpiresAt, etag: await this.touch(tx, secret) }
@@ -692,9 +763,11 @@ export class Vault {
     return this.run(caller, { action: 'version.promote', tenant, path, purpose: why }, async tx => {
       this.require(caller, 'manage', tenant, path)
       const secret = await this.findSecret(tx, tenant, path, true)
+      this.guardClientOwned(caller, secret)
       this.checkEtag(secret, input.etag)
       const version = await this.findVersion(tx, secret, number)
       if (version.state !== 'pending') conflict('Only a pending version can be promoted', 'invalid_state')
+      if (version.pendingExpiresAt && version.pendingExpiresAt <= new Date()) conflict(`Version ${number} expired before it was promoted. Generate a new one.`, 'version_expired')
       const previous = await this.latestEnabled(tx, secret.id)
       await this.setState(tx, secret, version, 'enabled')
       if (previous) await this.setState(tx, secret, previous, 'disabled')
@@ -707,6 +780,7 @@ export class Vault {
     return this.run(caller, { action: to === 'enabled' ? 'version.enable' : 'version.disable', tenant, path, purpose: why }, async tx => {
       this.require(caller, 'manage', tenant, path)
       const secret = await this.findSecret(tx, tenant, path, true)
+      this.guardClientOwned(caller, secret)
       this.checkEtag(secret, input.etag)
       const version = await this.findVersion(tx, secret, number)
       if (version.state === 'pending' && to === 'enabled') conflict('Promote a pending version instead of enabling it', 'invalid_state')
@@ -721,6 +795,7 @@ export class Vault {
     return this.run(caller, { action: 'version.destroy', tenant, path, purpose: why }, async tx => {
       this.require(caller, 'manage', tenant, path)
       const secret = await this.findSecret(tx, tenant, path, true)
+      this.guardClientOwned(caller, secret)
       this.checkEtag(secret, input.etag)
       const version = await this.findVersion(tx, secret, number)
       if (version.state === 'enabled') conflict('Disable the version before destroying it', 'invalid_state')
@@ -742,6 +817,7 @@ export class Vault {
     return this.run(caller, { action: 'alias.set', tenant, path }, async tx => {
       this.require(caller, 'manage', tenant, path)
       const secret = await this.findSecret(tx, tenant, path, true)
+      this.guardClientOwned(caller, secret)
       this.checkEtag(secret, input.etag)
       if (input.version === null) {
         await tx.delete(secretAliases).where(and(eq(secretAliases.secretId, secret.id), eq(secretAliases.name, name)))
@@ -761,6 +837,7 @@ export class Vault {
     return this.run(caller, { action: 'version.access', tenant, path, purpose: why }, async tx => {
       this.require(caller, 'access', tenant, path)
       const secret = await this.findSecret(tx, tenant, path)
+      this.guardExpired(secret)
       const wanted = input.version ?? 'latest'
       let number: number
       if (wanted === 'latest') number = (await this.latestEnabled(tx, secret.id))?.number ?? missing('The secret has no enabled version')
@@ -771,9 +848,11 @@ export class Vault {
       const [version] = await tx.select().from(secretVersions).where(and(eq(secretVersions.secretId, secret.id), eq(secretVersions.number, number)))
       if (!version) missing(`Version ${number} not found`)
       if (version.state === 'pending' && version.createdBy !== caller.principal.id) denied('Only the creator may read a pending version')
+      if (version.state === 'pending' && version.pendingExpiresAt && version.pendingExpiresAt <= new Date()) conflict(`Version ${number} expired before it was promoted`, 'version_expired')
       if (version.state === 'disabled') conflict(`Version ${number} is disabled`, 'version_disabled')
-      if (version.state === 'destroyed' || !version.ciphertext || !version.wrappedKey || !version.keyId) conflict(`Version ${number} is destroyed`, 'version_destroyed')
-      const value = decryptValue(this.keys, { ciphertext: version.ciphertext, wrappedKey: version.wrappedKey, keyId: version.keyId }, `${secret.id}:${number}`)
+      const sealed = sealedOf(version)
+      if (version.state === 'destroyed' || !sealed) conflict(`Version ${number} is destroyed`, 'version_destroyed')
+      const value = this.decrypt(secret, number, sealed!)
       return { version: number, state: version.state, value }
     })
   }
@@ -813,6 +892,7 @@ export class Vault {
     const { id: _id, prevHash, hash, keyId, ...rest } = row
     const key = keyId ? this.auditKeys.get(keyId) : undefined
     if (keyId && !key) return `it was signed with master key ${keyId}, which is not loaded`
+    if (!keyId && !this.allowUnsignedAudit) return 'it is unsigned. Only databases from before keyed audit hashing have such entries: set VAULT_AUDIT_ALLOW_UNSIGNED=true once and run "rewrap" to sign them'
     if (!keyId && signedSoFar) return 'it is unsigned but follows signed entries'
     if (prevHash !== previous) return 'it does not link to the entry before it'
     if (auditHash(previous, keyId ? { ...rest, keyId } : rest, key) !== hash) return 'its content does not match its hash'
@@ -840,20 +920,25 @@ export class Vault {
   /**
    * Run after making a new master key active: re-wraps every stored value's data key and re-signs the
    * whole audit chain under the active key, so earlier master keys can be removed from the config.
+   * Values sealed in the older "v1" format are re-encrypted so they are bound to their path as well.
    * The chain is verified in the same locked pass, so re-signing never hides earlier tampering.
    */
   async rewrapAll(): Promise<{ versions: number; auditEntries: number }> {
     let versions = 0
     for (;;) {
-      const batch = await this.db.select().from(secretVersions)
-        .where(and(ne(secretVersions.keyId, this.activeKey.id), sql`${secretVersions.wrappedKey} is not null`, sql`${secretVersions.ciphertext} is not null`)).limit(200)
+      const batch = await this.db.select({ version: secretVersions, secret: { id: secrets.id, tenant: secrets.tenant, path: secrets.path } })
+        .from(secretVersions).innerJoin(secrets, eq(secrets.id, secretVersions.secretId))
+        .where(and(or(ne(secretVersions.keyId, this.activeKey.id), like(secretVersions.ciphertext, 'v1.%')), sql`${secretVersions.wrappedKey} is not null`, sql`${secretVersions.ciphertext} is not null`)).limit(200)
       if (!batch.length) break
       await this.db.transaction(async tx => {
-        for (const version of batch) {
-          const sealed = rewrap(this.keys, this.activeKey, { ciphertext: version.ciphertext!, wrappedKey: version.wrappedKey!, keyId: version.keyId! }, `${version.secretId}:${version.number}`)
+        for (const { version, secret } of batch) {
+          const stored = sealedOf(version)!
+          const sealed = sealFormat(stored.ciphertext) === 'v1'
+            ? encryptValue(this.activeKey, this.decrypt(secret, version.number, stored), valueContext(secret, version.number))
+            : rewrap(this.keys, this.activeKey, stored, valueContext(secret, version.number, stored.ciphertext))
           // Matching the old wrapped key skips a version destroyed since it was read.
-          await tx.update(secretVersions).set({ wrappedKey: sealed.wrappedKey, keyId: sealed.keyId })
-            .where(and(eq(secretVersions.secretId, version.secretId), eq(secretVersions.number, version.number), eq(secretVersions.wrappedKey, version.wrappedKey!)))
+          await tx.update(secretVersions).set({ ciphertext: sealed.ciphertext, wrappedKey: sealed.wrappedKey, keyId: sealed.keyId })
+            .where(and(eq(secretVersions.secretId, version.secretId), eq(secretVersions.number, version.number), eq(secretVersions.wrappedKey, stored.wrappedKey)))
           versions++
         }
       })
@@ -889,12 +974,20 @@ export class Vault {
       .limit(500)
     let destroyed = 0
     for (const item of due) {
-      await this.run(null, { action: 'version.destroy', tenant: item.tenant, path: item.path, purpose: item.state === 'pending' ? 'pending version expired' : 'scheduled destruction' }, async tx => {
-        await tx.update(secretVersions).set({ state: 'destroyed', ciphertext: null, wrappedKey: null, pendingExpiresAt: null, destroyAfter: null, stateChangedAt: new Date() })
-          .where(and(eq(secretVersions.secretId, item.secretId), eq(secretVersions.number, item.number), eq(secretVersions.state, item.state)))
+      const purpose = item.state === 'pending' ? 'pending version expired' : 'scheduled destruction'
+      await this.db.transaction(async tx => {
+        // Lock the secret as every other change does, then destroy only if the version is still due:
+        // someone may have cancelled the destruction (enabled it, or disabled it again) since the list was read.
+        await tx.select({ id: secrets.id }).from(secrets).where(eq(secrets.id, item.secretId)).for('update')
+        const stillDue = item.state === 'pending' ? lte(secretVersions.pendingExpiresAt, new Date()) : lte(secretVersions.destroyAfter, new Date())
+        const changed = await tx.update(secretVersions).set({ state: 'destroyed', ciphertext: null, wrappedKey: null, pendingExpiresAt: null, destroyAfter: null, stateChangedAt: new Date() })
+          .where(and(eq(secretVersions.secretId, item.secretId), eq(secretVersions.number, item.number), eq(secretVersions.state, item.state), stillDue))
+          .returning({ number: secretVersions.number })
+        if (!changed.length) return false
         await tx.update(secrets).set({ etag: sql`gen_random_uuid()`, updatedAt: new Date() }).where(eq(secrets.id, item.secretId))
-        return { version: item.number }
-      }).then(() => { destroyed++ }).catch(error => console.error(`[vault] sweep could not destroy ${item.tenant}/${item.path} version ${item.number}:`, error instanceof Error ? error.message : error))
+        await this.appendAudit(tx, { principal: SYSTEM, ip: null, action: 'version.destroy', tenant: item.tenant, path: item.path, version: item.number, result: 'ok', purpose })
+        return true
+      }).then(done => { if (done) destroyed++ }).catch(error => console.error(`[vault] sweep could not destroy ${item.tenant}/${item.path} version ${item.number}:`, error instanceof Error ? error.message : error))
     }
     await this.db.delete(loginChallenges).where(lte(loginChallenges.createdAt, new Date(now.getTime() - 86_400_000)))
       .catch(error => console.error('[vault] sweep could not remove old sign-in challenges:', error instanceof Error ? error.message : error))

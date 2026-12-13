@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { after, before, test } from 'node:test'
-import { eq, sql } from 'drizzle-orm'
-import { auditHash, masterKey, newApiKey, sha256 } from '../lib/crypto'
+import { and, eq, sql } from 'drizzle-orm'
+import { auditHash, encryptValue, masterKey, newApiKey, sha256 } from '../lib/crypto'
 import { connect, migrate, type Database } from '../lib/db'
 import { VaultError } from '../lib/policy'
 import { auditLog, loginChallenges, principals, secrets, secretVersions } from '../lib/schema'
@@ -392,6 +392,155 @@ test('provision: generates once, keeps values, reports what a person must add, a
   assert.ok(reads.some(entry => entry.action === 'version.access' && entry.purpose === 'deploy payroll-api'))
 })
 
+test('values are bound to their path: a row moved to another path in the database does not decrypt', async () => {
+  const path = 'deployer/bound/production/KEY', moved = 'deployer/bound/production/MOVED'
+  await vault.createSecret(admin, { tenant: T, path, type: 'password' })
+  await vault.addVersion(admin, { tenant: T, path, value: 'bound-value', purpose: 'test' })
+  await database.db.update(secrets).set({ path: moved }).where(and(eq(secrets.tenant, T), eq(secrets.path, path)))
+  await assert.rejects(vault.accessVersion(admin, { tenant: T, path: moved, purpose: 'read moved row' }), /authenticate/)
+  await database.db.update(secrets).set({ path }).where(and(eq(secrets.tenant, T), eq(secrets.path, moved)))
+  assert.equal((await vault.accessVersion(admin, { tenant: T, path, purpose: 'read in place' })).value, 'bound-value')
+})
+
+test('values sealed before path binding (v1) still read until rewrap re-seals them', async () => {
+  const path = 'deployer/legacy/production/OLD'
+  await vault.createSecret(admin, { tenant: T, path, type: 'password' })
+  await vault.addVersion(admin, { tenant: T, path, value: 'placeholder', purpose: 'test' })
+  const [secret] = await database.db.select().from(secrets).where(and(eq(secrets.tenant, T), eq(secrets.path, path)))
+  // What a version written by an older vault looks like: the id:version context and the "v1" format.
+  const sealed = encryptValue(key, 'legacy-value', `${secret.id}:1`)
+  const v1 = (text: string) => text.replace(/^v2\./, 'v1.')
+  await database.db.update(secretVersions).set({ ciphertext: v1(sealed.ciphertext), wrappedKey: v1(sealed.wrappedKey) }).where(and(eq(secretVersions.secretId, secret.id), eq(secretVersions.number, 1)))
+  assert.equal((await vault.accessVersion(admin, { tenant: T, path, purpose: 'read legacy' })).value, 'legacy-value')
+})
+
+test('sign-in codes are stored keyed, so a database reader cannot test codes offline', async () => {
+  await vault.createPrincipal(admin, { name: 'Abena Owusu', kind: 'staff', email: 'abena@example.com' })
+  const started = (await vault.startLogin({ email: 'abena@example.com' }, '10.0.0.1'))!
+  const [row] = await database.db.select().from(loginChallenges).where(eq(loginChallenges.tokenHash, sha256(started.token)))
+  assert.notEqual(row.codeHash, sha256(`${row.id}:${started.code}`), 'not a plain hash of the code')
+  assert.equal((await vault.completeLogin({ email: 'abena@example.com', code: started.code }, '10.0.0.1')).principal.name, 'Abena Owusu')
+})
+
+test('sign-in requests sent at once still stop at the limit', async () => {
+  await vault.createPrincipal(admin, { name: 'Efua Asante', kind: 'staff', email: 'efua@example.com' })
+  const results = await Promise.all(Array.from({ length: 12 }, () => vault.startLogin({ email: 'efua@example.com' }, '10.0.0.1')))
+  assert.equal(results.filter(Boolean).length, 5)
+})
+
+test('staff limited to addresses are held to them on every request', async () => {
+  const person = await vault.createPrincipal(null, { name: 'Office only', kind: 'staff', allowedIps: ['10.9.0.0/16'] })
+  assert.ok(await vault.authenticateSession(person.id, '10.9.1.1'))
+  assert.equal(await code(vault.authenticateSession(person.id, '10.8.0.1')), '401:ip_not_allowed')
+  assert.equal(await code(vault.authenticateSession(person.id, 'unknown')), '401:ip_not_allowed')
+})
+
+test('refused API keys for a real principal are audited, without the key', async () => {
+  const app = await vault.createPrincipal(null, { name: 'Refused key app', kind: 'application' })
+  const wrong = `svk_${app.id}_${'A'.repeat(43)}`
+  assert.equal(await code(vault.authenticate(wrong, '10.0.0.9')), '401:unauthenticated')
+  const rows = await database.db.select().from(auditLog).where(and(eq(auditLog.principalId, app.id), eq(auditLog.action, 'principal.authenticate')))
+  assert.equal(rows.length, 1); assert.equal(rows[0].result, 'denied')
+  assert.ok(!JSON.stringify(rows[0]).includes('AAAA'), 'the key is not recorded')
+})
+
+test('applications cannot change the state or aliases of client-owned secrets', async () => {
+  const manager = await vault.createPrincipal(null, { name: 'Managing app', kind: 'application' })
+  await vault.setGrant(null, { principalId: manager.id, tenant: 'client-acme', prefix: 'owned', role: 'version_manager' })
+  const app = await vault.authenticate(manager.apiKey!, '10.0.0.5')
+  const path = 'owned/portal/KEY'
+  await vault.createSecret(admin, { tenant: 'client-acme', path, type: 'password', owner: 'client' })
+  await vault.addVersion(admin, { tenant: 'client-acme', path, value: 'client-value', purpose: 'handover' })
+  const { etag } = await vault.getSecret(admin, { tenant: 'client-acme', path })
+  assert.equal(await code(vault.changeState(app, { tenant: 'client-acme', path, version: 1, etag, purpose: 'x' }, 'disabled')), '403:denied')
+  assert.equal(await code(vault.setAlias(app, { tenant: 'client-acme', path, name: 'stable', version: 1, etag })), '403:denied')
+  assert.equal(await code(vault.destroyVersion(app, { tenant: 'client-acme', path, version: 1, etag, purpose: 'x' })), '403:denied')
+})
+
+test('an expired pending version can be neither read nor promoted', async () => {
+  const path = 'deployer/pending/production/KEY'
+  await vault.createSecret(admin, { tenant: T, path, type: 'password' })
+  const pending = await vault.generateVersion(deployer, { tenant: T, path, purpose: 'rotation' })
+  const [secret] = await database.db.select().from(secrets).where(and(eq(secrets.tenant, T), eq(secrets.path, path)))
+  await database.db.update(secretVersions).set({ pendingExpiresAt: new Date(Date.now() - 1000) }).where(and(eq(secretVersions.secretId, secret.id), eq(secretVersions.number, pending.version)))
+  assert.equal(await code(vault.accessVersion(deployer, { tenant: T, path, version: pending.version, purpose: 'apply' })), '409:version_expired')
+  const { etag } = await vault.getSecret(admin, { tenant: T, path })
+  assert.equal(await code(vault.promoteVersion(deployer, { tenant: T, path, version: pending.version, etag, purpose: 'promote' })), '409:version_expired')
+})
+
+test('provision does not generate a new value for a secret taken out of use', async () => {
+  const created = await vault.createPrincipal(null, { name: 'Regenerating deployer', kind: 'application' })
+  await vault.setGrant(null, { principalId: created.id, tenant: T, prefix: 'svc', role: 'editor' })
+  const app = await vault.authenticate(created.apiKey!, '10.0.0.7')
+  const first = await vault.provisionSecrets(app, { tenant: T, folder: 'svc/api/production', secrets: { SESSION_SECRET: 'key' }, purpose: 'deploy' })
+  const path = 'svc/api/production/SESSION_SECRET'
+  const { etag } = await vault.getSecret(admin, { tenant: T, path })
+  await vault.changeState(admin, { tenant: T, path, version: first.versions.SESSION_SECRET, etag, purpose: 'leaked, investigating' }, 'disabled')
+  assert.equal(await code(vault.provisionSecrets(app, { tenant: T, folder: 'svc/api/production', secrets: { SESSION_SECRET: 'key' }, purpose: 'deploy' })), '409:no_enabled_version')
+})
+
+test('export returns secrets named like built-in object properties', async () => {
+  for (const name of ['constructor', 'toString']) {
+    await vault.createSecret(admin, { tenant: T, path: `deployer/exp/${name}`, type: 'password' })
+    await vault.addVersion(admin, { tenant: T, path: `deployer/exp/${name}`, value: `${name}-value`, purpose: 'test' })
+  }
+  const { values } = await vault.exportSecrets(admin, { tenant: T, prefix: 'deployer/exp', purpose: 'test' })
+  assert.equal(values.constructor, 'constructor-value'); assert.equal(values.toString, 'toString-value')
+})
+
+test('a secret past its expireAt is no longer read by access, export or provision', async () => {
+  const folder = 'deployer/expiring/production', path = `${folder}/TOKEN`
+  assert.equal(await code(vault.createSecret(admin, { tenant: T, path, type: 'password', expireAt: '2000-01-01T00:00:00Z' })), '400:invalid')
+  await vault.createSecret(admin, { tenant: T, path, type: 'password', expireAt: new Date(Date.now() + 3_600_000).toISOString() })
+  await vault.addVersion(admin, { tenant: T, path, value: 'expiring-value', purpose: 'test' })
+  assert.equal((await vault.accessVersion(admin, { tenant: T, path, purpose: 'before expiry' })).value, 'expiring-value')
+  await database.db.update(secrets).set({ expireAt: new Date(Date.now() - 1000) }).where(and(eq(secrets.tenant, T), eq(secrets.path, path)))
+  assert.equal(await code(vault.accessVersion(admin, { tenant: T, path, purpose: 'after expiry' })), '409:secret_expired')
+  assert.equal(await code(vault.accessVersion(admin, { tenant: T, path, version: 1, purpose: 'pinned version' })), '409:secret_expired')
+  assert.deepEqual((await vault.exportSecrets(admin, { tenant: T, prefix: folder, purpose: 'export' })).values, {})
+  assert.equal(await code(vault.provisionSecrets(admin, { tenant: T, folder, secrets: { TOKEN: 'password' }, purpose: 'deploy' })), '409:secret_expired')
+})
+
+test('sweep does not destroy a version whose destruction was cancelled while it ran', async () => {
+  const path = 'deployer/sweep-race/production/KEY'
+  await vault.createSecret(admin, { tenant: T, path, type: 'password' })
+  await vault.addVersion(admin, { tenant: T, path, value: 'keep-me', purpose: 'v1' })
+  await vault.addVersion(admin, { tenant: T, path, value: 'newer', purpose: 'v2' })
+  let { etag } = await vault.getSecret(admin, { tenant: T, path })
+  ;({ etag } = await vault.changeState(admin, { tenant: T, path, version: 1, etag, purpose: 'roll forward' }, 'disabled'))
+  await vault.destroyVersion(admin, { tenant: T, path, version: 1, etag, purpose: 'retire' })
+  const [secret] = await database.db.select().from(secrets).where(and(eq(secrets.tenant, T), eq(secrets.path, path)))
+  const version1 = and(eq(secretVersions.secretId, secret.id), eq(secretVersions.number, 1))
+  await database.db.update(secretVersions).set({ destroyAfter: new Date(Date.now() - 1000) }).where(version1)
+  // A person cancels the destruction while the sweep is between reading what is due and destroying it.
+  let sweeping: Promise<unknown> | undefined
+  await database.db.transaction(async tx => {
+    await tx.select({ id: secrets.id }).from(secrets).where(eq(secrets.id, secret.id)).for('update')
+    await tx.update(secretVersions).set({ destroyAfter: null }).where(version1)
+    sweeping = vault.sweep()
+    await new Promise(resolve => setTimeout(resolve, 300))
+  })
+  await sweeping
+  const [after] = await database.db.select().from(secretVersions).where(version1)
+  assert.equal(after.state, 'disabled', 'the cancelled destruction did not happen')
+})
+
+test('stripping every audit signature is caught unless unsigned entries are explicitly allowed', async () => {
+  const original = await database.db.select().from(auditLog).orderBy(auditLog.id)
+  let previous = 'genesis'
+  for (const row of original) {
+    const { id, prevHash: _prev, hash: _hash, keyId: _keyId, ...rest } = row
+    const hash = auditHash(previous, rest)
+    await database.db.update(auditLog).set({ keyId: null, prevHash: previous, hash }).where(eq(auditLog.id, id))
+    previous = hash
+  }
+  const strict = await vault.verifyAudit()
+  assert.equal(strict.brokenAt, original[0].id); assert.match(strict.reason ?? '', /unsigned/)
+  assert.equal((await new Vault(database.db, [key], key, { allowUnsignedAudit: true }).verifyAudit()).brokenAt, null, 'a pre-keyed log still verifies when allowed')
+  for (const row of original) await database.db.update(auditLog).set({ keyId: row.keyId, prevHash: row.prevHash, hash: row.hash }).where(eq(auditLog.id, row.id))
+  assert.equal((await vault.verifyAudit()).brokenAt, null)
+})
+
 // Runs last: it moves everything to a new master key.
 test('rewrap moves values and the audit log to a new master key, so the old one can be retired', async () => {
   const before = (await vault.accessVersion(admin, { tenant: T, path: P, purpose: 'check before rewrap' })).value
@@ -403,6 +552,9 @@ test('rewrap moves values and the audit log to a new master key, so the old one 
   const audit = await retired.verifyAudit()
   assert.equal(audit.brokenAt, null); assert.equal(audit.unsigned, 0)
   assert.equal((await retired.accessVersion(admin, { tenant: T, path: P, purpose: 'check after rewrap' })).value, before)
+  // Values from before path binding are re-sealed in the current format.
+  assert.equal((await retired.accessVersion(admin, { tenant: T, path: 'deployer/legacy/production/OLD', purpose: 'check after rewrap' })).value, 'legacy-value')
+  assert.equal((await database.db.execute(sql`select count(*)::int as n from secret_versions where ciphertext like 'v1.%'`)).rows[0].n, 0)
   // A broken chain is refused rather than re-signed.
   await database.db.execute(sql`update audit_log set purpose = 'edited' where id = 5`)
   await assert.rejects(new Vault(database.db, [next], next).rewrapAll(), /broken at entry 5/)

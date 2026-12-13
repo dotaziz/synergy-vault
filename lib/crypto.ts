@@ -2,7 +2,10 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, ran
 import { PASSWORD_CHARSETS, type GeneratePolicy } from './policy'
 
 // Envelope encryption: each version gets its own data key; data keys are wrapped by
-// the master key, which lives outside the database. Format: v1.<iv>.<tag>.<ciphertext>.
+// the master key, which lives outside the database. Format: <format>.<iv>.<tag>.<ciphertext>.
+// "v1" values were sealed with a context of only the secret id and version; "v2" values (all new
+// ones) also bind the project and path, so a row moved to another path in the database no longer
+// decrypts. The crypto is the same; the format says which context the vault must rebuild.
 
 export interface MasterKey { id: string; key: Buffer }
 
@@ -18,17 +21,24 @@ export function parseMasterKey(text: string): MasterKey {
   return masterKey(material)
 }
 
-function seal(key: Buffer, plaintext: Buffer, context: string) {
+export type SealFormat = 'v1' | 'v2'
+
+/** The format a stored ciphertext was sealed with. */
+export function sealFormat(sealed: string): SealFormat {
+  return sealed.startsWith('v1.') ? 'v1' : 'v2'
+}
+
+function seal(key: Buffer, plaintext: Buffer, context: string, format: SealFormat = 'v2') {
   const iv = randomBytes(12)
   const cipher = createCipheriv('aes-256-gcm', key, iv)
   cipher.setAAD(Buffer.from(context))
   const body = Buffer.concat([cipher.update(plaintext), cipher.final()])
-  return ['v1', iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), body.toString('base64url')].join('.')
+  return [format, iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), body.toString('base64url')].join('.')
 }
 
 function open(key: Buffer, sealed: string, context: string) {
   const [format, iv, tag, body] = sealed.split('.')
-  if (format !== 'v1' || !iv || !tag || body === undefined) throw new Error('Unsupported ciphertext format')
+  if ((format !== 'v1' && format !== 'v2') || !iv || !tag || body === undefined) throw new Error('Unsupported ciphertext format')
   const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'base64url'))
   decipher.setAAD(Buffer.from(context))
   decipher.setAuthTag(Buffer.from(tag, 'base64url'))
@@ -37,7 +47,7 @@ function open(key: Buffer, sealed: string, context: string) {
 
 export interface Sealed { ciphertext: string; wrappedKey: string; keyId: string }
 
-/** Encrypts a value. `context` (e.g. "<secret id>:<version>") is bound in, so ciphertexts cannot be swapped between rows. */
+/** Encrypts a value. `context` (the secret's id, version and location) is bound in, so ciphertexts cannot be swapped between rows. */
 export function encryptValue(master: MasterKey, value: string, context: string): Sealed {
   const dataKey = randomBytes(32)
   try {
@@ -52,12 +62,12 @@ export function decryptValue(keys: MasterKey[], sealed: Sealed, context: string)
   try { return open(dataKey, sealed.ciphertext, context).toString('utf8') } finally { dataKey.fill(0) }
 }
 
-/** Re-wraps a data key under a new master key without touching the value. */
+/** Re-wraps a data key under a new master key without touching the value. The wrapped key keeps the value's format. */
 export function rewrap(keys: MasterKey[], target: MasterKey, sealed: Sealed, context: string): Sealed {
   const master = keys.find(item => item.id === sealed.keyId)
   if (!master) throw new Error(`Master key ${sealed.keyId} is not loaded`)
   const dataKey = open(master.key, sealed.wrappedKey, `key:${context}`)
-  try { return { ciphertext: sealed.ciphertext, wrappedKey: seal(target.key, dataKey, `key:${context}`), keyId: target.id } } finally { dataKey.fill(0) }
+  try { return { ciphertext: sealed.ciphertext, wrappedKey: seal(target.key, dataKey, `key:${context}`, sealFormat(sealed.ciphertext)), keyId: target.id } } finally { dataKey.fill(0) }
 }
 
 /** A separate 32-byte key for one purpose (sessions, audit), derived from a master key with HKDF. */
@@ -83,6 +93,14 @@ export function generateValue(policy: GeneratePolicy): string {
 // The secret has 256 bits of entropy, so a fast hash is enough.
 
 export function sha256(value: string) { return createHash('sha256').update(value).digest('hex') }
+
+/**
+ * Hash of a sign-in code, keyed with a key derived from the master key. A 6-digit code has only a
+ * million values, so a plain hash would let anyone who can read the database find it offline.
+ */
+export function loginCodeHash(key: Buffer, challengeId: string, code: string) {
+  return createHmac('sha256', key).update(`${challengeId}:${code}`).digest('hex')
+}
 
 /** A new API key; pass an existing id to rotate that principal's key. */
 export function newApiKey(id = randomBytes(9).toString('base64url')) {

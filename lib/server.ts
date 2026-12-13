@@ -20,7 +20,7 @@ export function runtime(): Runtime {
   }
   const config = loadConfig()
   const database = connect(config.databaseUrl)
-  const vault = new Vault(database.db, config.keys, config.activeKey, { destroyDelayDays: config.destroyDelayDays })
+  const vault = new Vault(database.db, config.keys, config.activeKey, { destroyDelayDays: config.destroyDelayDays, allowUnsignedAudit: config.allowUnsignedAudit })
   // If the database is unreachable, forget this attempt so the next request retries.
   const ready = migrate(database.db).catch(async error => {
     if (holder.__synergyVault?.ready === ready) holder.__synergyVault = undefined

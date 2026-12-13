@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { BodyTooLarge, readBody } from '@/lib/body'
 import { VaultError } from '@/lib/policy'
 import { cookies } from 'next/headers'
 import { clientIp, getVault } from '@/lib/server'
@@ -69,12 +70,9 @@ export async function POST(request: Request, context: { params: Promise<{ operat
   const { operation } = await context.params
   const handler = Object.hasOwn(OPERATIONS, operation) ? OPERATIONS[operation] : undefined
   if (!handler) return failure(404, 'unknown_operation', `Unknown operation ${operation}`)
-  // Refuse an oversized body before reading it, when the client says how big it is.
-  const declared = Number(request.headers.get('content-length'))
-  if (declared > MAX_BODY_BYTES) return failure(413, 'too_large', 'Request bodies are limited to 128 KB')
   try {
-    const text = await request.text()
-    if (Buffer.byteLength(text) > MAX_BODY_BYTES) return failure(413, 'too_large', 'Request bodies are limited to 128 KB')
+    // Counted while reading, so a chunked body without Content-Length cannot be buffered whole.
+    const text = await readBody(request, MAX_BODY_BYTES)
     let body: unknown
     try { body = text ? JSON.parse(text) : {} } catch { return failure(400, 'invalid_json', 'The body must be JSON') }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return failure(400, 'invalid_json', 'The body must be a JSON object')
@@ -82,6 +80,7 @@ export async function POST(request: Request, context: { params: Promise<{ operat
     const caller = await callerFor(request, vault)
     return NextResponse.json(await handler(vault, caller, body as Body), { headers: noStore })
   } catch (error) {
+    if (error instanceof BodyTooLarge) return failure(413, 'too_large', error.message)
     if (error instanceof VaultError) return failure(error.status, error.code, error.message)
     console.error(`[vault] ${operation} failed:`, error)
     return failure(500, 'internal', 'The vault could not complete the request')
