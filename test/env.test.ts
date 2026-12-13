@@ -13,7 +13,7 @@ test('parses common .env syntax', () => {
 })
 
 test('formatting round-trips through parsing', () => {
-  const values = { SIMPLE: 'abc123', SPACED: 'has space', QUOTED: 'say "hi"', NEWLINE: 'a\nb', SLASH: 'C:\\path' }
+  const values = { SIMPLE: 'abc123', SPACED: 'has space', QUOTED: 'say "hi"', NEWLINE: 'a\nb', SLASH: 'C:\\path', WINDOWS: 'C:\\new\\table', RETURN: 'a\r\nb' }
   const parsed = parseEnv(formatEnv(values))
   assert.deepEqual(Object.fromEntries(parsed.entries.map(entry => [entry.name, entry.value])), values)
 })

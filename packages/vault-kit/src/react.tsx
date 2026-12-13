@@ -26,16 +26,27 @@ interface KitApi {
 
 const Context = createContext<KitApi | null>(null)
 
+const REQUEST_TIMEOUT_MS = 15_000
+
 async function send<T>(endpoint: string, body: KitRequest): Promise<T> {
-  let response: Response
+  const controller = new AbortController()
+  // Covers the body as well as the headers, so a stalled request cannot leave a field busy forever.
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
   try {
-    response = await fetch(endpoint, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', [KIT_HEADER]: '1' }, body: JSON.stringify(body) })
-  } catch {
-    throw new VaultKitError('The vault could not be reached', 0, 'network')
+    let response: Response
+    let data: { error?: { message?: string; code?: string } } | null
+    try {
+      response = await fetch(endpoint, { method: 'POST', credentials: 'same-origin', signal: controller.signal, headers: { 'Content-Type': 'application/json', [KIT_HEADER]: '1' }, body: JSON.stringify(body) })
+      data = await response.json().catch(() => (controller.signal.aborted ? Promise.reject(new Error('timed out')) : null))
+    } catch {
+      throw new VaultKitError(controller.signal.aborted ? 'The vault did not answer in time' : 'The vault could not be reached', 0, 'network')
+    }
+    if (!response.ok) throw new VaultKitError(data?.error?.message ?? `Request failed (${response.status})`, response.status, data?.error?.code ?? 'unknown')
+    if (!data) throw new VaultKitError('The vault sent a response that could not be read', response.status, 'invalid_response')
+    return data as T
+  } finally {
+    clearTimeout(timer)
   }
-  const data = await response.json().catch(() => null)
-  if (!response.ok) throw new VaultKitError(data?.error?.message ?? `Request failed (${response.status})`, response.status, data?.error?.code ?? 'unknown')
-  return data as T
 }
 
 /** Wrap your app (or one form) once. `endpoint` is where you mounted createVaultHandler. */
@@ -109,6 +120,10 @@ export function VaultSecretField(props: VaultSecretFieldProps) {
   const [busy, setBusy] = useState(false)
   const canBrowse = !!browsePrefix && !!kit?.status?.ok && kit.status.canList
   const tooShort = !!minLength && value.length > 0 && value.length < minLength
+
+  // The list belongs to one folder and one kit: drop it when either changes, so the picker never
+  // offers names from somewhere else.
+  useEffect(() => { setOptions(null); setPicking(false) }, [browsePrefix, kit])
 
   function flash(text: string) {
     setMessage(text)
@@ -227,8 +242,15 @@ export function useVaultSecret({ path, type = 'password', autoFill = true, autoG
   const inflight = useRef<{ value: string; promise: Promise<{ version: number }> } | null>(null)
   const touched = useRef(false)
   const generateKey = autoGenerate ? JSON.stringify(autoGenerate) : ''
+  const currentPath = useRef(path)
 
   useEffect(() => {
+    // A new path is a different secret: forget the old value and any save of it, so it can neither be
+    // shown as this one nor counted as already saved here.
+    if (currentPath.current !== path) {
+      currentPath.current = path
+      setValue(''); setSource('empty'); saved.current = null; inflight.current = null
+    }
     touched.current = false
     if (!autoFill) { setOrigin({ path, state: 'new' }); return }
     if (!kit.status) { setOrigin({ path, state: 'checking' }); return }
@@ -266,8 +288,11 @@ export function useVaultSecret({ path, type = 'password', autoFill = true, autoG
     if (inflight.current?.value === value) return inflight.current.promise
     // No await before this line: a second call in the same tick must see the first one here.
     const promise = kit.save(path, value, { type, note }).then(result => {
-      saved.current = value
-      setOrigin({ path, state: 'filled', version: result.version, updatedAt: new Date().toISOString() })
+      // Ignore a save that finishes after the field moved to another path.
+      if (currentPath.current === path) {
+        saved.current = value
+        setOrigin({ path, state: 'filled', version: result.version, updatedAt: new Date().toISOString() })
+      }
       return result
     })
     inflight.current = { value, promise }

@@ -3,7 +3,7 @@ export function formatEnv(values: Record<string, string>) {
   return Object.keys(values).sort().map(name => {
     const value = values[name]
     const safe = /^[A-Za-z0-9_./:@+=-]*$/.test(value)
-    return `${name}=${safe ? value : `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`}`
+    return `${name}=${safe ? value : `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r')}"`}`
   }).join('\n') + '\n'
 }
 

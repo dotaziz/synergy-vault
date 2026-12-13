@@ -23,7 +23,7 @@ To try unreleased changes, install from a checkout instead: `npm install ../syne
 Then set, on the server only:
 
 ```sh
-VAULT_URL=https://vault.example.com
+VAULT_URL=https://vault.example.com    # https is required; plain http only for localhost
 VAULT_API_KEY=svk_…     # the app's key from People & access, with "Can edit" on its folder
 ```
 

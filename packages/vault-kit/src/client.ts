@@ -97,6 +97,12 @@ export function parseManifest(value: unknown): VaultManifest {
 }
 
 // Reads, plus provisioning, which is safe to repeat: it never generates a value twice.
+/** Loopback hosts, where plain http never leaves the machine. */
+function isLoopback(hostname: string) {
+  const host = hostname.replace(/^\[|\]$/g, '')
+  return host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host)
+}
+
 const READS = new Set(['secrets.get', 'secrets.list', 'secrets.export', 'secrets.provision', 'folders.list', 'projects.list', 'versions.access', 'rotations.due'])
 
 export class VaultClient {
@@ -105,6 +111,12 @@ export class VaultClient {
 
   constructor(private readonly options: VaultClientOptions) {
     if (!options.url || !options.apiKey) throw new Error('VaultClient needs url and apiKey')
+    let parsed: URL
+    try { parsed = new URL(options.url) } catch { throw new Error('VaultClient url must be an absolute address, e.g. https://vault.example.com') }
+    // The key and every value travel in the request, so plain http is allowed only on this machine.
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback(parsed.hostname))) {
+      throw new Error('VaultClient url must use https (plain http is allowed only for localhost)')
+    }
     this.base = options.url.replace(/\/+$/, '')
     this.doFetch = options.fetch ?? fetch
   }
@@ -118,7 +130,7 @@ export class VaultClient {
         return await this.once<T>(operation, body)
       } catch (error) {
         lastError = error
-        const retryable = !(error instanceof VaultClientError) || error.status >= 500 || error.status === 0
+        const retryable = !(error instanceof VaultClientError) || error.status >= 500 || error.status === 0 || error.code === 'invalid_response'
         if (!retryable || attempt === attempts) throw error
         await new Promise(resolve => setTimeout(resolve, 250 * 2 ** (attempt - 1)))
       }
@@ -128,23 +140,33 @@ export class VaultClient {
 
   private async once<T>(operation: string, body: Record<string, unknown>): Promise<T> {
     const controller = new AbortController()
+    // The deadline covers reading the body as well as the headers, so a stalled response cannot hang.
     const timer = setTimeout(() => controller.abort(), this.options.timeoutMs ?? 10_000)
-    let response: Response
-    try {
-      response = await this.doFetch(`${this.base}/api/v1/${operation}`, {
-        method: 'POST', signal: controller.signal, cache: 'no-store',
-        headers: { Authorization: `Bearer ${this.options.apiKey}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-    } catch (error) {
+    const unreachable = (error: unknown) => {
       const reason = controller.signal.aborted ? 'timed out' : error instanceof Error ? error.message : 'failed'
-      throw new VaultClientError(`The vault is unreachable (${reason})`, 0, 'unreachable')
+      return new VaultClientError(`The vault is unreachable (${reason})`, 0, 'unreachable')
+    }
+    try {
+      let response: Response
+      try {
+        response = await this.doFetch(`${this.base}/api/v1/${operation}`, {
+          // Never follow a redirect: it would carry the key, and any value being written, somewhere else.
+          method: 'POST', signal: controller.signal, cache: 'no-store', redirect: 'error',
+          headers: { Authorization: `Bearer ${this.options.apiKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+      } catch (error) { throw unreachable(error) }
+      let text: string
+      try { text = await response.text() } catch (error) { throw unreachable(error) }
+      let data: { error?: { code: string; message: string } } | null = null
+      try { data = text ? JSON.parse(text) : null } catch { data = null }
+      if (!response.ok) throw new VaultClientError(data?.error?.message ?? `Vault request failed (${response.status})`, response.status, data?.error?.code ?? 'unknown')
+      // A success that cannot be read is not a success: a write may or may not have happened.
+      if (!data || typeof data !== 'object') throw new VaultClientError(`The vault sent a response that could not be read (${response.status})`, response.status, 'invalid_response')
+      return data as T
     } finally {
       clearTimeout(timer)
     }
-    const data = await response.json().catch(() => null) as { error?: { code: string; message: string } } | null
-    if (!response.ok) throw new VaultClientError(data?.error?.message ?? `Vault request failed (${response.status})`, response.status, data?.error?.code ?? 'unknown')
-    return data as T
   }
 
   /** Splits a reference into project and path. */

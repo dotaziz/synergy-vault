@@ -8,7 +8,7 @@
 // Reads VAULT_URL, VAULT_API_KEY, VAULT_PROJECT (or --project) and VAULT_ENVIRONMENT (or --environment).
 // Values never go to the logs.
 import { spawn } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, fchmodSync, openSync, readFileSync, writeSync } from 'node:fs'
 import { parseManifest, serviceFolder, VaultClient, VaultClientError } from './client.js'
 import { envName, formatEnv } from './env.js'
 
@@ -85,15 +85,27 @@ async function main() {
     }
     values = result.values
   } else values = await vault.export(target as string, purpose, recursive)
+  // Different paths can turn into one name ("db/password" and "DB_PASSWORD"); refuse rather than pick one.
+  const byName = new Map<string, string[]>()
+  for (const path of Object.keys(values)) byName.set(envName(path), [...(byName.get(envName(path)) ?? []), path])
+  const clashes = [...byName].filter(([, paths]) => paths.length > 1)
+  if (clashes.length) throw new Error(`These secrets would share an environment variable name: ${clashes.map(([name, paths]) => `${name} (${paths.join(', ')})`).join('; ')}. Rename one in the vault.`)
   const env = Object.fromEntries(Object.entries(values).map(([path, value]) => [envName(path), value]))
   if (action === 'env') {
-    // A written file is readable only by its owner.
-    if (out) { writeFileSync(out, formatEnv(env), { mode: 0o600 }); console.error(`Wrote ${Object.keys(env).length} values to ${out}`) }
+    if (out) {
+      // Readable only by its owner, also when the file already existed with wider permissions: it is
+      // emptied on open and narrowed before anything is written to it.
+      const fd = openSync(out, 'w', 0o600)
+      try { fchmodSync(fd, 0o600); writeSync(fd, formatEnv(env)) } finally { closeSync(fd) }
+      console.error(`Wrote ${Object.keys(env).length} values to ${out}`)
+    }
     else process.stdout.write(formatEnv(env))
     return
   }
   if (!command.length) throw new Error(`Give the command to run after --\n\n${usage}`)
-  const child = spawn(command[0], command.slice(1), { stdio: 'inherit', env: { ...process.env, ...env } })
+  // The command gets the values, not the key that fetched them.
+  const { VAULT_API_KEY: _key, ...inherited } = process.env
+  const child = spawn(command[0], command.slice(1), { stdio: 'inherit', env: { ...inherited, ...env } })
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => child.kill(signal))
   child.on('exit', (code, signal) => { process.exitCode = code ?? (signal ? 1 : 0) })
 }

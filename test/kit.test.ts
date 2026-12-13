@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createElement } from 'react'
 import { renderToString } from 'react-dom/server'
-import { VaultClientError } from '../packages/vault-kit/src/client'
+import { VaultClient, VaultClientError } from '../packages/vault-kit/src/client'
 import { generatePassword } from '../packages/vault-kit/src/generate'
 // The React half is tested as built (dist), exactly as apps receive it; npm test builds it first.
 import { VaultKitProvider, VaultSecretField } from '../packages/vault-kit/dist/react.js'
@@ -131,11 +131,11 @@ test('provision: one call returns every value; missing "provided" secrets stop w
     sent.push(JSON.parse(String(init?.body)))
     return Response.json({ tenant: 'payroll-app', folder: 'payroll-api/production', values: { DB_PASSWORD: 'p' }, versions: { DB_PASSWORD: 1 }, generated: ['DB_PASSWORD'], missing })
   }
-  const ok = new VaultClient({ url: 'http://vault.test', apiKey: 'svk_x', project: 'payroll-app', fetch: answer([]) as typeof fetch })
+  const ok = new VaultClient({ url: 'https://vault.test', apiKey: 'svk_x', project: 'payroll-app', fetch: answer([]) as typeof fetch })
   const result = await ok.provision('payroll-api/production', { DB_PASSWORD: 'password' }, 'deploy')
   assert.deepEqual(result.values, { DB_PASSWORD: 'p' })
   assert.deepEqual(sent[0], { tenant: 'payroll-app', folder: 'payroll-api/production', secrets: { DB_PASSWORD: 'password' }, purpose: 'deploy' })
-  const short = new VaultClient({ url: 'http://vault.test', apiKey: 'svk_x', project: 'payroll-app', fetch: answer(['STRIPE_KEY']) as typeof fetch })
+  const short = new VaultClient({ url: 'https://vault.test', apiKey: 'svk_x', project: 'payroll-app', fetch: answer(['STRIPE_KEY']) as typeof fetch })
   await assert.rejects(short.provision('payroll-api/production', { STRIPE_KEY: 'provided' }), (error: VaultClientError) => error.code === 'missing_values' && error.message.includes('payroll-app/payroll-api/production/STRIPE_KEY'))
   assert.equal((await short.provision('payroll-api/production', { STRIPE_KEY: 'provided' }, undefined, { allowMissing: true })).missing[0], 'STRIPE_KEY')
 })
@@ -172,4 +172,22 @@ test('CLI: run --manifest provisions the service and starts it with the values',
   } finally {
     server.close(); rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('client: https only (except localhost), never follows redirects, and an unreadable success is an error', async () => {
+  assert.throws(() => new VaultClient({ url: 'http://vault.example.com', apiKey: 'svk_x' }), /https/)
+  assert.ok(new VaultClient({ url: 'http://localhost:4100', apiKey: 'svk_x' }))
+  assert.ok(new VaultClient({ url: 'http://127.0.0.1:4100', apiKey: 'svk_x' }))
+  let seen: RequestInit | undefined
+  const client = new VaultClient({ url: 'https://vault.test', apiKey: 'svk_x', project: 'p', retries: 0, fetch: (async (_url: unknown, init?: RequestInit) => { seen = init; return new Response('<html>proxy error</html>', { status: 200 }) }) as typeof fetch })
+  await assert.rejects(client.call('versions.add', {}), (error: VaultClientError) => error.code === 'invalid_response')
+  assert.equal(seen?.redirect, 'error')
+})
+
+test('client: the timeout also covers a body that never finishes', async () => {
+  const stalled = (async (_url: unknown, init?: RequestInit) => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode('{"value":')); init?.signal?.addEventListener('abort', () => controller.error(new Error('aborted'))) },
+  }), { status: 200 })) as typeof fetch
+  const client = new VaultClient({ url: 'https://vault.test', apiKey: 'svk_x', project: 'p', retries: 0, timeoutMs: 200, fetch: stalled })
+  await assert.rejects(client.call('versions.add', {}), (error: VaultClientError) => error.code === 'unreachable' && /timed out/.test(error.message))
 })
