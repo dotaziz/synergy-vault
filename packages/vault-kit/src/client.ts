@@ -211,10 +211,14 @@ export class VaultClient {
     return this.call<SecretInfo & { created: boolean }>('secrets.ensure', { ...this.resolve(ref), type, ...options })
   }
 
-  /** Stores a value as the new latest version, creating the secret if needed. */
-  async put(ref: SecretRef, value: string, purpose?: string, type: SecretType = 'password', options: { labels?: Record<string, string>; rotationDays?: number } = {}) {
-    await this.ensure(ref, type, options)
-    return this.call<{ version: number; etag: string }>('versions.add', { ...this.resolve(ref), value, purpose })
+  /**
+   * Stores a value as the new latest version, creating the secret if needed. With `expectedLatest` (the latest
+   * version you read, 0 for none) the vault refuses with 409 `version_conflict` if someone added one since.
+   */
+  async put(ref: SecretRef, value: string, purpose?: string, type: SecretType = 'password', options: { labels?: Record<string, string>; rotationDays?: number; expectedLatest?: number } = {}) {
+    const { expectedLatest, ...secretOptions } = options
+    await this.ensure(ref, type, secretOptions)
+    return this.call<{ version: number; etag: string }>('versions.add', { ...this.resolve(ref), value, purpose, ...(expectedLatest === undefined ? {} : { expectedLatest }) })
   }
 
   /**

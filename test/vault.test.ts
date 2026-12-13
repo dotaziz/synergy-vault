@@ -562,3 +562,16 @@ test('rewrap moves values and the audit log to a new master key, so the old one 
   await database.db.execute(sql`update audit_log set purpose = 'edited' where id = 5`)
   await assert.rejects(new Vault(database.db, [next], next).rewrapAll(), /broken at entry 5/)
 })
+
+test('a write with expectedLatest is refused once someone added a newer version', async () => {
+  const path = 'deployer/refund-app/production/token'
+  await vault.ensureSecret(admin, { tenant: T, path, type: 'api_key' })
+  const first = await vault.addVersion(deployer, { tenant: T, path, value: 'manager-value-one', purpose: 'copy', expectedLatest: 0 })
+  assert.equal(first.version, 1, 'expectedLatest 0 writes to a secret with no versions')
+  // Someone adds a version after the copy read version 1.
+  await vault.addVersion(admin, { tenant: T, path, value: 'person-added-value', purpose: 'manual' })
+  assert.equal(await code(vault.addVersion(deployer, { tenant: T, path, value: 'manager-value-two', purpose: 'copy', expectedLatest: 1 })), '409:version_conflict')
+  assert.equal((await vault.accessVersion(deployer, { tenant: T, path, purpose: 'check' })).value, 'person-added-value', "the person's value stays latest")
+  assert.equal((await vault.addVersion(deployer, { tenant: T, path, value: 'manager-value-two', purpose: 'copy', expectedLatest: 2 })).version, 3)
+  assert.equal(await code(vault.addVersion(deployer, { tenant: T, path, value: 'x'.repeat(20), purpose: 'copy', expectedLatest: -1 })), '400:invalid')
+})

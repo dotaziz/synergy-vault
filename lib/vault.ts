@@ -741,12 +741,22 @@ export class Vault {
   }
 
   /** Stores a caller-supplied value as a new enabled version. */
-  async addVersion(caller: Caller, input: { tenant: unknown; path: unknown; value: unknown; purpose: unknown }) {
+  /**
+   * With `expectedLatest` (the latest enabled version the caller read, 0 for none) the write is refused when
+   * someone added a version since, so a copy made from an old read never buries a newer value.
+   */
+  async addVersion(caller: Caller, input: { tenant: unknown; path: unknown; value: unknown; purpose: unknown; expectedLatest?: unknown }) {
     const tenant = tenantName(input.tenant), path = secretPath(input.path), value = secretValue(input.value), why = parsePurpose(input.purpose)
+    const expected = input.expectedLatest === undefined ? undefined
+      : Number.isInteger(input.expectedLatest) && (input.expectedLatest as number) >= 0 ? input.expectedLatest as number : bad('expectedLatest is a version number, or 0 for none')
     return this.run(caller, { action: 'version.add', tenant, path, purpose: why }, async tx => {
       this.require(caller, 'add', tenant, path)
       const secret = await this.findSecret(tx, tenant, path, true)
       this.guardClientOwned(caller, secret)
+      if (expected !== undefined) {
+        const latest = (await this.latestEnabled(tx, secret.id))?.number ?? 0
+        if (latest !== expected) conflict(`${tenant}/${path} changed: its latest version is ${latest || 'none'}, not ${expected || 'none'}. Read it again before writing.`, 'version_conflict')
+      }
       const { number } = await this.storeVersion(tx, caller, secret, value, why, 'enabled')
       return { version: number, state: 'enabled' as const, etag: await this.touch(tx, secret, true) }
     })

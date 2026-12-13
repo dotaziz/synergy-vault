@@ -191,3 +191,20 @@ test('client: the timeout also covers a body that never finishes', async () => {
   const client = new VaultClient({ url: 'https://vault.test', apiKey: 'svk_x', project: 'p', retries: 0, timeoutMs: 200, fetch: stalled })
   await assert.rejects(client.call('versions.add', {}), (error: VaultClientError) => error.code === 'unreachable' && /timed out/.test(error.message))
 })
+
+test('put sends expectedLatest with the new version only, and omits it when not given', async () => {
+  const bodies: Array<{ operation: string; body: Record<string, unknown> }> = []
+  const fetch = (async (url: string, init: { body: string }) => {
+    const operation = new URL(url).pathname.split('/').pop()!
+    bodies.push({ operation, body: JSON.parse(init.body) })
+    const result = operation === 'secrets.ensure' ? { path: 'a/b', type: 'password', created: false } : { version: 4, etag: 'e' }
+    return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } })
+  }) as unknown as typeof globalThis.fetch
+  const client = new VaultClient({ url: 'https://vault.example.com', apiKey: 'svk_test_key', project: 'synergy', fetch, retries: 0 })
+  await client.put('a/b', 'value-1234567890', 'copy', 'password', { expectedLatest: 3 })
+  await client.put('a/b', 'value-1234567890', 'copy')
+  assert.deepEqual(bodies.map(item => item.operation), ['secrets.ensure', 'versions.add', 'secrets.ensure', 'versions.add'])
+  assert.equal(bodies[0].body.expectedLatest, undefined, 'not sent to secrets.ensure')
+  assert.equal(bodies[1].body.expectedLatest, 3)
+  assert.ok(!('expectedLatest' in bodies[3].body))
+})
